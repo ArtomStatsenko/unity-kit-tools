@@ -1,0 +1,2280 @@
+#!/usr/bin/env python3
+"""kit-asm — unused asmdef references and usings, and how far assemblies are from Unity-free
+
+Your branch — what it changed since its base, untracked files too
+  check    [--base REF]                       unneeded usings, unused or missing references · exit 1
+  fix      [--base REF]                       remove them: usings, then the references that frees
+  compile  [--base REF]                       compile what it touched and ours above it · exit 2
+                                              exit 1 if any assembly has no rsp
+                                              (an unchanged reference assembly comes from
+                                              ~/.cache/kit-asm/ref, kept two weeks)
+  normalize-refs string|guid [--base REF] [--apply]
+                                              normalize references in branch-touched asmdefs
+                                              (preview by default; no compiler needed)
+
+Whole project — or only the assemblies named
+  refs     [--apply] [--only ASM,…] [asm …]   references an assembly compiles without
+  usings   [--apply] [--only NS,…] [--list] [asm …]
+                                              unnecessary usings: a summary, per file for named
+                                              assemblies, one path:line each with --list
+  engine   [--only TYPE,…] [asm …]          what compiles without UnityEngine, what holds the rest
+  core     [--only ASM,…] [asm …]             noEngineReferences trees that are Unity-free · exit 1
+  reset                                       forget the cached results
+
+Options
+  --json       emit one JSON result on stdout; progress goes to stderr
+  --apply      edit the files, compile what was edited, put it all back if that fails
+  --only       narrow to these references / namespaces / engine types / blockers
+  --base REF   the base (or KIT_BASE, kit-test's too); by default the merge-base with the nearest
+               of the remote's default branch, origin/main, origin/master and local main/master
+  asm          an exact assembly name or an unambiguous dotted suffix
+
+Good to know
+  · Run from the repo root, any worktree. No Unity needed: flags and package references come from
+    a Library/Bee with this checkout's packages (its own, a worktree's, a kit-unity mirror's).
+  · Checked with Unity's compiler and the editor's defines, so Rider may still flag a removal.
+    check/fix verify imports in conditional code per directive. refs keeps references guarded by #if.
+  · check and fix also try remaining single-line imports in file and namespace headers. A second-pass removal
+    keeps its line break and must preserve the compiled DLL, XML documentation and diagnostics.
+  · A removal can free another: rerun after --apply. usings needs a .NET SDK.
+  · check and fix only warn about an assembly they cannot compile (new, broken): it does not block.
+
+Exit  0 done · 1 something to fix, skipped or not edited, or a usage error · 2 compile errors
+"""
+import atexit
+import collections
+import concurrent.futures as cf
+import contextlib
+import functools
+import glob
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+CACHE = "Library/kit-asm.json"
+# Unity's test asmdef template asks for these; they never block core and are never dropped by refs
+TEST_RUNNER = {"UnityEngine.TestRunner", "UnityEditor.TestRunner"}
+JOBS = int(os.environ.get("JOBS", max(1, (os.cpu_count() or 4) // 2)))
+T0 = time.time()
+REPO = UNITY = UNITY_EXE = CSC = DAG = TMP = BASE = DOTNET = None  # filled by setup(); BASE is the checkout DAG belongs to
+OURS, DEPS, FRESH = {}, {}, {}  # load(): {assembly: dir}, {assembly: resolved references}; rebuild(): {assembly: ref.dll}
+NO_ENGINE, UNSAFE = set(), set()  # load(): ours with noEngineReferences, with allowUnsafeCode
+SCRIPT_CACHE = {}  # scripts(): {(directory as given, cwd): its .cs files}, for this load
+EDITOR_ONLY = set()
+ASMREF_DIRS = {}  # load(): {an assembly's directory: the folders .asmref files hand to it}
+CSC_VERSIONS, VERSION_LOCK = {}, threading.Lock()
+# The Library/Bee references Unity puts in an assembly's rsp beyond its .asmdef's, measured over every rsp of ours
+AUTO_REFS = {"UnityEngine.UI", "UnityEditor.UI", "UnityEngine.TestRunner", "UnityEditor.TestRunner"}
+BEE_REF = re.compile(r'^-r:"(?:[^"]*/)?Library/Bee/artifacts/[^/"]+\.dag/([^/"]+)\.ref\.dll"$')
+UNITY_DLL = re.compile(r'^-r:"[^"]*(?:/Unity\.app/Contents/|/Editor/Data/)[^"]*\.dll"$', re.I)  # the install's: engine modules, editor, .NET shims
+JSON_RESULT = {}
+REPORT = None  # where say() prints: stdout, or stderr when --list owns stdout
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import kit_platform as platform
+import kit_help
+from kit_preview import confirm
+
+
+def die(message):
+    sys.exit("✗ " + message)
+
+
+def setup(refresh=True):
+    """Locate the compiler and the template rsp files. refs, usings and engine need them; core and reset do not."""
+    global REPO, UNITY, UNITY_EXE, UNITY_DLL, CSC, DAG, TMP, BASE, DOTNET
+    try:
+        project = open("ProjectSettings/ProjectVersion.txt", encoding="utf-8-sig").read()
+    except OSError:
+        die("run it from the root of the Unity project: no ProjectSettings/ProjectVersion.txt here")
+    match = re.search(r"m_EditorVersion: (\S+)", project)
+    if not match:
+        die("ProjectSettings/ProjectVersion.txt has no m_EditorVersion")
+    try:
+        UNITY_EXE = platform.editor_path(match.group(1))
+        UNITY = platform.editor_data(UNITY_EXE).replace("\\", "/")
+    except OSError as error:
+        die(str(error))
+    UNITY_DLL = re.compile(r'^-r:"' + re.escape(UNITY.rstrip("/")) + r'/[^"]*\.dll"$', re.I)
+    CSC = UNITY + "/Resources/Scripting/DotNetSdkRoslyn/csc.dll"
+    if not os.path.exists(CSC):
+        die(f"no compiler at {CSC} — check UT_UNITY")
+    bundled = UNITY + "/Resources/Scripting/NetCoreRuntime/dotnet" + (".exe" if os.name == "nt" else "")
+    DOTNET = bundled if os.path.exists(bundled) else "dotnet"
+    REPO = os.getcwd().replace(os.sep, "/")
+    BASE = template_root()
+    if BASE is None:
+        if not refresh:
+            die("no Library/Bee template here, in a worktree or in a kit-unity mirror — --plan cannot refresh it")
+        result, failure, errors = recompile("refresh", "no Library/Bee here, in a worktree or in a kit-unity mirror")
+        if result != "ok":
+            for error in errors:
+                print(error)
+            die(failure or "no compile started within 180s · open the project in Unity and let it compile")
+        BASE = REPO
+    rsps = glob.glob(f"{BASE}/Library/Bee/artifacts/*.dag/*.rsp")
+    if not rsps:
+        die("no Library/Bee/artifacts/*.dag/*.rsp — open the project in Unity and let it compile first")
+    # Player builds can be newer than the Editor import in the same Bee directory.
+    editor_rsps = [p for p in rsps if not re.search(r"P(?:Dbg)?\.dag[/\\]", p)]
+    if not editor_rsps:
+        die("no Editor response files in Library/Bee · open the project in Unity")
+    DAG = os.path.dirname(max(editor_rsps, key=os.path.getmtime)).replace(os.sep, "/")
+    if BASE != REPO:
+        for path in ("Packages/manifest.json", "Packages/packages-lock.json"):
+            if read(path) != read(f"{BASE}/{path}"):
+                say(f"! {path} differs from {BASE}: package references come from there")
+    TMP = tempfile.mkdtemp(prefix="kit-asm-")
+    atexit.register(shutil.rmtree, TMP, ignore_errors=True)
+
+
+def read(path):
+    try:
+        return open(path, "rb").read()
+    except OSError:
+        return None
+
+
+def main_checkout():
+    common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
+    return os.path.dirname(common) if common else os.getcwd()
+
+
+# kit-unity's mirror and its pool copies <mirror>-2, -3, …: Unity builds a Library in each for the branch it ran. One pool
+# a project, named after its main checkout (its worktrees share it) — as kit-unity names it
+MIRROR = os.environ.get("UT_MIRROR") or platform.mirror_path(main_checkout())
+
+
+@functools.lru_cache(None)
+def template_root():
+    """The checkout whose Library/Bee rsp files serve as the template, or None when none has one. An agent's
+    worktree has no Library of its own, and the main worktree's may be of a branch with other packages (no
+    UniRx there, say), whose references would not compile here: so of the checkouts with one — this one, the
+    main worktree, the other worktrees, the kit-unity mirrors — the first whose Packages/packages-lock.json
+    is this checkout's; with none, this one or the main worktree (setup() says the packages differ)."""
+    worktrees = [line.removeprefix("worktree ") for line in git("worktree", "list", "--porcelain") if line.startswith("worktree ")]
+    mirrors = [MIRROR] + sorted(glob.glob(glob.escape(MIRROR) + "-*"))
+    built = [root for root in dict.fromkeys([os.getcwd(), *worktrees, *mirrors])
+             if glob.glob(f"{glob.escape(root)}/Library/Bee/artifacts/*.dag/*.rsp")]
+    lock = read("Packages/packages-lock.json")
+    same = [root for root in built if read(f"{root}/Packages/packages-lock.json") == lock]
+    usual = [root for root in built if root in (os.getcwd(), (worktrees or [os.getcwd()])[0])]
+    return (same or usual or [None])[0]
+
+
+def unity_on(repo, commands):
+    """'editor', 'batch' or None: recognize native Unity commands without matching sibling projects."""
+    found = None
+    target = repo.replace("\\", "/").rstrip("/")
+    for command in commands:
+        normalized = command.replace("\\", "/")
+        if not re.search(r'(?:^|[/\s"\'])Unity(?:\.exe)?(?:["\']?\s|$)', normalized, re.I):
+            continue
+        project = re.search(r'-projectpath\s+(?:"([^"]+)"|\'([^\']+)\'|(\S+))', normalized, re.I)
+        actual = next((value for value in project.groups() if value), "").rstrip("/") if project else ""
+        if actual and (actual.casefold() == target.casefold() if re.match(r"^[A-Za-z]:/", target) else actual == target):
+            found = "batch" if re.search(r"\s-batchmode(?:\s|$)", normalized, re.I) else "editor"
+            if found == "batch":
+                return found
+    return found
+
+
+def verify_edits(edited):
+    """After --apply: compile the edited assemblies in full from the files now on disk, and on failure name
+    the edited files the errors are in and put every edited file back. A dropped using or reference changes no API, so nothing that
+    depends on them can break."""
+    info, _ = load()  # the edited .asmdef files
+    home = homes(info)
+    dirs = list(home)
+    owners = sorted({home[owner] for path in edited if (owner := owner_dir(path, dirs))})
+    names = [name for name, entry in info.items() if entry["dir"] in owners]
+    with cf.ThreadPoolExecutor(JOBS) as pool:
+        results = run_all(pool, compile_run, names, "Compile edited assemblies", lambda result: result[0] is False, "failed")
+    if any(ok is None for ok, _ in results):
+        say(f"! verify · an edited assembly has no rsp in the template · the edits are not verified, {plural(restore_edits(), 'file')} put back")
+        return False
+    errors = located_errors(stdout for _, stdout in results)
+    broken = [(name, stdout) for name, (ok, stdout) in zip(names, results) if ok is False]
+    if not errors and not broken:
+        EDITED.clear()  # verified: nothing to put back any more
+        return True
+    if not errors:  # the compiler failed with no error CS line (a crash, a bad option): not a pass
+        for name, stdout in broken:
+            print(f"{short(name)}: the compiler failed, no error CS line · " + " | ".join(stdout.strip().splitlines()[-3:])[:300])
+        die(f"the edited assemblies could not be compiled · the edits are not verified, {plural(restore_edits(), 'file')} put back")
+    for error in errors:
+        print(error)
+    blamed = blame(errors, edited, dirs)
+    if blamed:
+        print(f"edited files the errors are in · {len(blamed)}")
+        for path in blamed:
+            print("    " + os.path.basename(path))
+    die(f"the edited assemblies do not compile · the edits break them, {plural(restore_edits(), 'file')} put back")
+
+
+EDITED = {}  # path -> (original bytes, last written bytes and version)
+
+
+def write_edit(path, raw, text):
+    data = text.encode("utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8")
+    target, version, current = platform.read_for_update(path)
+    original, expected, version = EDITED.get(path, (raw, raw, version))
+    if current != raw or current != expected:
+        die(f"{path}: file changed before edit, rerun")
+    written = platform.write_checked(target, version, data)
+    EDITED[path] = original, data, written
+
+
+def restore_edits():
+    restored, conflicts = 0, []
+    for path, (original, expected, written) in list(EDITED.items()):
+        try:
+            target, _, current = platform.read_for_update(path)
+            if current != expected:
+                raise OSError(f"{path}: file changed after edit")
+            platform.write_checked(target, written, original)
+            restored += 1
+        except OSError as error:
+            conflicts.append(str(error))
+        del EDITED[path]
+    if conflicts:
+        die("rollback incomplete · " + " · ".join(conflicts))
+    return restored
+
+
+def located_errors(outputs):
+    """The compiler's error lines, with their file relative to the repo, each once."""
+    return list(dict.fromkeys(line.removeprefix(REPO + "/") for stdout in outputs
+                              for line in re.findall(r"^\s*(\S.*error CS\d+.*)$", stdout, re.M)))
+
+
+def owner_dir(path, assembly_dirs):
+    """The folder of the assembly a file belongs to: the deepest asmdef folder above it."""
+    return max((d for d in assembly_dirs if path.startswith(d + "/")), key=len, default=None)
+
+
+def blame(errors, edited, assembly_dirs):
+    """The edited files behind the error lines: an edited .cs with an error, or the edited .asmdef of the
+    assembly whose source has one."""
+    failing = {re.sub(r"\(\d+,\d+\).*", "", error).strip() for error in errors}
+
+    owners = {owner_dir(path, assembly_dirs) for path in failing}
+    return sorted(path for path in edited
+                  if path in failing or path.endswith(".asmdef") and os.path.dirname(path) in owners)
+
+
+def recompile(label, reason):
+    """('ok' | 'timeout' | 'failed', the failure line, the unique error CS lines): the open editor is focused,
+    a closed one runs in batch mode; a batch-mode Unity already on the project stops the run."""
+    try:
+        commands = [command for _, _, command in platform.processes()]
+    except OSError as error:
+        die(f"cannot inspect running editors safely: {error}")
+    holder = unity_on(REPO, commands)
+    if holder == "batch":
+        die(f"{reason} and a batch-mode Unity holds the project · let it finish")
+    started = time.time()
+    pad = f"{label:<9} "
+    if holder == "editor":
+        say(f"{pad}{reason} · focusing Unity to recompile")
+        run = subprocess.run(platform.command(os.path.join(os.path.dirname(__file__), "kit-wait"), "--focus", "--timeout", "180"), capture_output=True, text=True, encoding="utf-8", errors="replace")
+        text, failure = run.stdout, "the editor's compile failed"
+        if run.returncode == 5:
+            return "timeout", "", []
+        code = run.returncode
+    else:
+        log = "Library/kit-asm-refresh.log"
+        say(f"{pad}{reason} · Unity is closed, compiling in batch mode")
+        code = batch_compile(log, label)
+        text = open(log, encoding="utf-8", errors="ignore").read() if os.path.exists(log) else ""
+        failure = f"the batch-mode compile failed (exit {code}) · see {log}"
+    if code != 0:
+        return "failed", failure, list(dict.fromkeys(re.findall(r"^\s*(\S.*error CS\d+.*)$", text, re.M)))
+    say(f"{pad}✓ recompiled · {fmt(time.time() - started)}")
+    return "ok", "", []
+
+
+def batch_compile(log, label="refresh"):
+    """Runs Unity in batch mode on the project and returns its exit code, drawing the build's progress
+    from the [done/total] lines Bee writes to the log at quarter milestones."""
+    if os.path.exists(log):
+        os.remove(log)
+    unity = subprocess.Popen([UNITY_EXE, "-batchmode", "-quit", "-nographics",
+                              "-projectPath", REPO, "-logFile", log])
+    started, offset, done, total, shown = time.time(), 0, 0, 0, -2
+    while unity.poll() is None:
+        time.sleep(0.25)
+        try:
+            with open(log, "rb") as stream:
+                stream.seek(offset)
+                chunk = stream.read()
+        except OSError:
+            chunk = b""
+        chunk = chunk[: chunk.rfind(b"\n") + 1]  # a line still being written waits for the next poll
+        offset += len(chunk)
+        for step in re.findall(rb"^\[ *(\d+)/ *(\d+) ", chunk, re.M):
+            done, total = map(int, step)
+        if total and re.search(rb"^\*\*\* Tundra build ", chunk, re.M):  # an incremental build skips the last steps
+            done = total - 1
+        line, milestone = bee_progress(done, total, time.time() - started, label)
+        if milestone > shown:
+            shown = milestone
+            say(line)
+    return unity.returncode
+
+
+def bee_progress(done, total, elapsed, label="refresh"):
+    """(the progress line, a key that changes once per quarter) for Bee's last [done/total] step."""
+    if not total:
+        return f"{label:<9} starting Unity · {fmt(elapsed)}", -1
+    done = min(done + 1, total)  # Bee numbers its steps from 0
+    return (f"{label:<9} {done}/{total} {done * 100 // total:>3}% · "
+            + ("finishing · " if done == total else "") + f"{fmt(elapsed)}",
+            done * 4 // total)
+
+
+def git(*args):
+    return [line for line in subprocess.check_output(["git", *args], text=True, encoding="utf-8", errors="surrogateescape").split("\n") if line]
+
+
+def git_paths(command, *args):
+    """The paths a git command lists, NUL-separated (-z): a name git would quote (non-ASCII, a quote) stays as on disk."""
+    return [path for path in subprocess.check_output(["git", command, "-z", *args], text=True, encoding="utf-8", errors="surrogateescape").split("\0") if path]
+
+
+def fmt(sec):
+    return f"{int(sec // 60)}m{int(sec % 60):02d}s" if sec >= 60 else f"{sec:.0f}s"
+
+
+def short(name):
+    return name
+
+
+def plural(count, one, many=None):
+    """'1 file', '2 files'; many for an irregular plural ('assembly', 'assemblies')."""
+    return f"{count} {one if count == 1 else many or one + 's'}"
+
+
+def assemblies(count):
+    return plural(count, "assembly", "assemblies")
+
+
+def unity_version():
+    return re.search(r"m_EditorVersion: (\S+)", open("ProjectSettings/ProjectVersion.txt", encoding="utf-8-sig").read()).group(1)
+
+
+# what the C# compiler counts as a line break: the line numbers IDE0005 reports are counted by these
+LINE_BREAK = re.compile(r"(\r\n|[\r\n\u0085\u2028\u2029])")
+
+
+def split_lines(text):
+    """[(line, the line break after it)], numbered as the compiler numbers them, mixed line breaks too;
+    the last line's break is ''. Joining them back gives the text."""
+    parts = LINE_BREAK.split(text)
+    return list(zip(parts[0::2], parts[1::2] + [""]))
+
+
+def has_directive(text, name):
+    """Does the source hold the #name directive? Lines as the compiler counts them, BOM off."""
+    return any(re.match(rf"\s*#\s*{name}\b", line) for line, _ in split_lines(text.removeprefix("\ufeff")))
+
+
+def has_if(text):
+    """Does the source hold conditional code (#if, so #elif and #else too)? Its other branches are code the
+    editor's compile never sees: a player build, another platform."""
+    return has_directive(text, "if")
+
+
+def on_disk(pattern):
+    """The files under Assets/ or Packages/ that Unity imports: what is on the disk, tracked or not, ignored by
+    git or not, but not in the folders Unity skips (a hidden one, or one whose name ends in ~)."""
+    return sorted(path for path in (path.replace(os.sep, "/") for path in glob.glob(pattern, recursive=True))
+                  if not any(part.startswith(".") or part.endswith("~") for part in path.split("/")[:-1]))
+
+
+def say(message):
+    print(message, flush=True, file=REPORT)
+
+
+def run_all(pool, fn, items, label, hit=lambda result: False, hit_label="found"):
+    """pool.map with progress at quarter milestones and a final summary."""
+    items = list(items)
+    total = len(items)
+    results = [None] * total
+    if not total:
+        return results
+    started = time.time()
+    last_milestone = 0
+    say(f"⏳ {label} 0/{total}")
+    results[0] = fn(items[0])
+    done, hits = 1, int(bool(hit(results[0])))
+    pending = {pool.submit(fn, item): index for index, item in enumerate(items) if index}
+
+    def draw(mark="⏳ "):
+        return f"{mark}{label} {done}/{total} · {hit_label} {hits} · {time.time() - started:.0f} s"
+
+    while pending:
+        finished, _ = cf.wait(pending, timeout=0.25, return_when=cf.FIRST_COMPLETED)
+        for future in finished:
+            result = results[pending.pop(future)] = future.result()
+            done += 1
+            hits += bool(hit(result))
+        milestone = done * 4 // total
+        if done < total and milestone > last_milestone:
+            last_milestone = milestone
+            say(draw())
+    say(draw("✓ "))
+    return results
+
+
+def load():
+    """({assembly name: its path, directory and parsed asmdef}, {guid: assembly name})."""
+    info, guid = {}, {}
+    # what is on the disk, as Unity sees it: an agent tests a new assembly before it commits it
+    for path in on_disk("Assets/**/*.asmdef") + on_disk("Packages/**/*.asmdef"):
+        asmdef = json.load(open(path, encoding="utf-8-sig"))
+        name = asmdef.get("name")
+        if not isinstance(name, str) or not name or any(part in name for part in ("/", "\\", "\0")):
+            die(f"invalid assembly name in {path}")
+        refs = asmdef.get("references", [])
+        if not isinstance(refs, list) or any(not isinstance(ref, str) for ref in refs):
+            die(f"invalid references in {path}")
+        if name in info:
+            die(f"duplicate assembly name {name}: {info[name]['path']} and {path}")
+        info[name] = dict(path=path, dir=os.path.dirname(path), d=asmdef)
+        meta = re.search(r"guid: (\w+)", open(path + ".meta", encoding="utf-8-sig").read()) if os.path.exists(path + ".meta") else None
+        if meta:  # a new asmdef Unity has not imported yet has no .meta: nothing references it by GUID
+            guid[meta.group(1)] = asmdef["name"]
+    if not info:
+        die("no asmdef under Assets/ or embedded Packages/ here — run it from the root of the project's checkout")
+    for value, name, _ in foreign_asmdefs():
+        if value:
+            guid.setdefault(value, name)
+    OURS.clear()
+    OURS.update({name: entry["dir"] for name, entry in info.items()})
+    DEPS.clear()
+    DEPS.update({name: {guid.get(ref[5:], ref) if ref.startswith("GUID:") else ref for ref in entry["d"].get("references", [])}
+                 for name, entry in info.items()})
+    EDITOR_ONLY.clear()
+    EDITOR_ONLY.update(name for name, entry in info.items() if entry["d"].get("includePlatforms") == ["Editor"])
+    NO_ENGINE.clear()
+    NO_ENGINE.update(name for name, entry in info.items() if entry["d"].get("noEngineReferences"))
+    UNSAFE.clear()
+    UNSAFE.update(name for name, entry in info.items() if entry["d"].get("allowUnsafeCode"))
+    ASMREF_DIRS.clear()
+    SCRIPT_CACHE.clear()
+    for path in on_disk("Assets/**/*.asmref") + on_disk("Packages/**/*.asmref"):  # an .asmref hands its folder's scripts to the assembly it names
+        try:
+            target = json.load(open(path, encoding="utf-8-sig"))["reference"]
+        except (OSError, ValueError, KeyError):
+            continue
+        name = guid.get(target[5:], target) if target.startswith("GUID:") else target
+        if name in info:
+            ASMREF_DIRS.setdefault(info[name]["dir"], []).append(os.path.dirname(path))
+    return info, guid
+
+
+@functools.lru_cache(None)
+def foreign_asmdefs():
+    """[(guid, assembly name, directory)] for registry packages in the template Library/PackageCache/.
+    guid is None for one with no .meta yet
+    (Unity has not imported it): a reference by its name still resolves."""
+    cache = f"{template_root() or '.'}/Library/PackageCache"
+    paths = glob.glob(f"{cache}/**/*.asmdef", recursive=True)
+    found = []
+    for path in paths:
+        try:
+            name = json.load(open(path, encoding="utf-8-sig"))["name"]
+        except (OSError, ValueError, KeyError):
+            continue
+        match = re.search(r"guid: (\w+)", (read(path + ".meta") or b"").decode(errors="ignore"))
+        found.append((match and match.group(1), name, os.path.dirname(path).replace(os.sep, "/")))
+    return found
+
+
+def scripts(directory):
+    """The .cs files Unity compiles into the assembly whose .asmdef sits in directory: its own folder's, and
+    those of the folders .asmref files hand to it (ASMREF_DIRS, from load())."""
+    # walked once until the next load(). The key is the directory AS GIVEN: the paths come back in its form, relative
+    # or absolute, and csc runs in the template's checkout — a relative path handed to a caller that asked with an
+    # absolute one was compiled from that checkout, another branch's file.
+    cached = SCRIPT_CACHE.get((directory, os.getcwd()))
+    if cached is None:
+        absolute = os.path.isabs(directory)
+        key = (platform.relative_path(directory, REPO) if absolute else os.path.normpath(directory)).replace(os.sep, "/")
+        folders = [os.path.join(REPO, folder) if absolute else folder for folder in ASMREF_DIRS.get(key, ())]
+        cached = SCRIPT_CACHE[directory, os.getcwd()] = own_sources(directory) + [path for folder in folders for path in own_sources(folder)]
+    return list(cached)
+
+
+def homes(info):
+    """{folder: the directory of the assembly its scripts compile into}: each asmdef's own, and each .asmref's."""
+    return {entry["dir"]: entry["dir"] for entry in info.values()} \
+        | {folder: home for home, folders in ASMREF_DIRS.items() for folder in folders}
+
+
+def own_sources(directory):
+    """The .cs files under directory: a nested folder with an .asmdef or .asmref of its own left out (an .asmref
+    hands its folder to the assembly it names: scripts() adds it there)."""
+    out = []
+    for root, dirs, files in os.walk(directory):
+        if root != directory and any(file.endswith((".asmdef", ".asmref")) for file in files):
+            dirs[:] = []
+            continue
+        dirs[:] = [name for name in dirs if not (name.startswith(".") or name.endswith("~"))]  # Unity skips them
+        out += [os.path.join(root, file).replace(os.sep, "/") for file in files if file.endswith(".cs")]
+    return out
+
+
+def resolve_names(names, info):
+    """Prefer an exact assembly name; accept only a unique dotted suffix otherwise."""
+    only = []
+    for name in names:
+        matches = [name] if name in info else sorted(full for full in info if full.endswith("." + name))
+        if not matches:
+            die(f"no such assembly: {name}")
+        if len(matches) > 1:
+            die(f"ambiguous assembly {name}: {', '.join(matches)}; use its full name")
+        only.append(matches[0])
+    return sorted(set(only))
+
+
+def rsp_lines(name, drop=()):
+    """(flags and references, source files) to compile one of our assemblies from this checkout, or None
+    when the template has no rsp for it (a new assembly). The flags, defines and Unity, plugin and package
+    references come from the template rsp; the references to ours from the .asmdef on disk, pointing at
+    their ref-only rebuild; the sources from this checkout. Unity's rsp holds direct references only.
+    drop: references left out, as if gone from the .asmdef."""
+    rsp = f"{DAG}/{name}.rsp"
+    if not os.path.exists(rsp):
+        return None
+    flags, have = [], set()
+    raw = read(rsp)
+    if not raw:
+        return None
+    for line in raw.decode("utf-8-sig", "replace").replace("\\", "/").splitlines():
+        bee = BEE_REF.match(line)
+        # a package Unity referenced is one the .asmdef names, or one Unity adds on its own (AUTO_REFS): one the
+        # branch removed from the .asmdef goes
+        if bee and (bee.group(1) in OURS or bee.group(1) in drop or bee.group(1) not in DEPS[name] | AUTO_REFS
+                    or was_ours(bee.group(1))) \
+                or line.startswith(('"Assets/', '"Packages/', "-out:", "-refout:", "-doc:", "-warnaserror")):
+            continue
+        flags.append(line)
+        have |= {bee.group(1)} if bee else set()
+    # allowUnsafeCode as the .asmdef says now, not as it was when Unity wrote the template
+    flags = [line for line in flags if not re.fullmatch(r"-unsafe[+-]?", line)] + (["-unsafe"] if name in UNSAFE else [])
+    if has_engine(flags) == (name in NO_ENGINE):  # the branch flipped noEngineReferences since the template
+        flags = [line for line in flags if not UNITY_DLL.match(line)] + unity_dlls(name not in NO_ENGINE)
+    for ref in sorted(DEPS[name] - set(drop) - have):
+        if ref in OURS:
+            # one with no script of its own: Unity builds nothing, so the template's ref.dll is stale code
+            if ref in FRESH or scripts(os.path.join(REPO, OURS[ref])):
+                flags.append(f'-r:"{FRESH.get(ref, f"{DAG}/{ref}.ref.dll")}"')
+        elif os.path.exists(f"{DAG}/{ref}.ref.dll") and not was_ours(ref):  # a package the branch added to the .asmdef
+            flags.append(f'-r:"{DAG}/{ref}.ref.dll"')
+    return flags, sorted(scripts(os.path.join(REPO, OURS[name])))
+
+
+@functools.lru_cache(None)
+def was_ours(name):
+    """Does a removed assembly's template compile project-owned Assets/ or Packages/ sources?"""
+    if name in OURS or any(foreign == name for _, foreign, _ in foreign_asmdefs()):
+        return False
+    rsp = f"{DAG}/{name}.rsp"
+    return os.path.exists(rsp) and bool(re.search(r'^"(?:Assets|Packages)/', open(rsp, encoding="utf-8-sig").read().replace("\\", "/"), re.M))
+
+
+def has_engine(lines):
+    return any(line.endswith('/UnityEngine.CoreModule.dll"') for line in lines)
+
+
+@functools.lru_cache(None)
+def unity_dlls(engine):
+    """The Unity install's -r: lines from a template rsp of ours with UnityEngine, or one without."""
+    for name in sorted(OURS):
+        rsp = f"{DAG}/{name}.rsp"
+        lines = open(rsp, encoding="utf-8-sig").read().replace("\\", "/").split("\n") if os.path.exists(rsp) else []
+        if lines and has_engine(lines) == engine:
+            return [line for line in lines if UNITY_DLL.match(line)]
+    return []
+
+
+FILE_FLAGS = ("r", "reference", "analyzer", "a", "additionalfile")  # each names one file csc reads
+PLAIN_FLAGS = re.compile(r"^[-/](define|d|nowarn|langversion|utf8output|runtimemetadataversion|preferreduilang|optimize|o|nologo|deterministic"
+                         r"|debug|nullable|target|t|warn|w|warnaserror|unsafe|noconfig|nostdlib|checked|platform|shared)[+-]?(:|$)", re.I)
+
+
+SHAS = {}  # file identity and timestamps to sha256, within this process
+
+
+def file_sha(path):
+    """A file's content hash, None when it is not there; read again whenever the file is not the one hashed before."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    if os.name == "nt":
+        return hashlib.sha256(open(path, "rb").read()).hexdigest()
+    seen = (path, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    if seen not in SHAS:
+        SHAS[seen] = hashlib.sha256(open(path, "rb").read()).hexdigest()
+    return SHAS[seen]
+
+
+def compile_inputs(flags, dotnet, compiler):
+    """Everything a compile reads besides its sources, for a cache key: the compiler (its bytes and its version),
+    the directory relative paths start from, and the content of every file a flag names. None — no cache —
+    when a flag is not one known here (a response file, a key file, a resource, an alias, a list of files),
+    or the compiler does not say its version: a compile that is not understood whole is run, never reused.
+    The flags themselves are in what it returns, a file-naming one as its file's content."""
+    with VERSION_LOCK:
+        if (dotnet, compiler) not in CSC_VERSIONS:
+            CSC_VERSIONS[dotnet, compiler] = subprocess.run([dotnet, compiler, "-version"], cwd=BASE, capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
+    if not CSC_VERSIONS[dotnet, compiler] or not file_sha(compiler):
+        return None
+    found = [os.path.realpath(BASE), os.path.realpath(shutil.which(dotnet) or dotnet), file_sha(compiler), CSC_VERSIONS[dotnet, compiler]]
+    flags_key = flag_inputs(flags)
+    return found + flags_key if flags_key is not None else None
+
+
+def flag_inputs(flags):
+    found = []
+    for line in flags:
+        if line.lstrip().startswith("#"):
+            continue  # a comment in a csc.rsp
+        try:
+            tokens = shlex.split(line)
+        except ValueError:
+            return None
+        for token in tokens:
+            option, _, value = token.partition(":")
+            if option[:1] in "-/" and option[1:].lower() in FILE_FLAGS and value and not re.search(r"[=;,]", value):
+                # by content, not by path: a reference rebuilt in this run's own folder is the same reference
+                path = os.path.realpath(os.path.join(BASE, value))
+                try:
+                    sha = file_sha(path)
+                except OSError:
+                    return None
+                if sha is None:
+                    return None
+                found.append((option[1:].lower(), sha))
+            elif PLAIN_FLAGS.match(token):
+                found.append(token)
+            else:
+                return None
+    return found
+
+
+def compile_run(name, drop_refs=(), drop_engine=False, refonly=False, csc=None, extra=(), parts=None, output=None):
+    """(ok, the compiler's output); ok is None when the template has no rsp for the assembly."""
+    if parts is None:
+        parts = rsp_lines(name, drop_refs)
+    if parts is None:
+        return None, ""
+    flags, sources = parts
+    workdir = tempfile.mkdtemp(dir=TMP)
+    if drop_engine:
+        flags = [line for line in flags if not (line.startswith("-r:") and re.search(r"/(UnityEngine|UnityEditor)[^/]*\.dll\"$", line))]
+    inputs = None
+    if refonly:
+        compiler = csc or CSC
+        dotnet = DOTNET if csc is None else "dotnet"
+        inputs = compile_inputs(flags, dotnet, compiler)
+    if refonly and inputs is not None:
+        key = hashlib.sha256(repr((name, inputs, extra, [(source, file_sha(source)) for source in sources])).encode()).hexdigest()
+        cache_dir = os.path.join(platform.cache_path("kit-asm"), "ref", key[:2])
+        os.makedirs(cache_dir, exist_ok=True)
+        # an entry is <key>-<its own sha256>.dll: one rename publishes it whole, and a file that is not what its name says is not served
+        for cached in glob.glob(f"{glob.escape(cache_dir)}/{key}-*.dll"):
+            try:
+                expected = os.path.basename(cached)[len(key) + 1:-4]
+                with open(cached, "rb") as stream:
+                    valid = os.fstat(stream.fileno()).st_size > 0 and hashlib.file_digest(stream, "sha256").hexdigest() == expected
+                if valid:
+                    os.utime(cached)  # used: prune_refs() keeps it
+                    FRESH[name] = cached
+                    shutil.rmtree(workdir)
+                    return True, ""
+            except FileNotFoundError:
+                continue  # pruned by another checkout
+            with contextlib.suppress(OSError):
+                os.remove(cached)
+        cache_tmp = tempfile.mkdtemp(dir=cache_dir)
+        out = f"{cache_tmp}/{name}.dll"  # csc derives the assembly identity from the output filename
+    elif refonly:
+        out, cache_tmp = f"{TMP}/ref/{name}.dll", None  # not understood whole: compiled every time, as before the cache
+    else:
+        out, cache_tmp = output or f"{workdir}/{name}.dll", None  # InternalsVisibleTo matches by file name
+    lines = flags + [f'"{source}"' for source in sources] + (["-refonly"] if refonly else []) + [f'-out:"{out}"', *extra]
+    open(workdir + "/a.rsp", "w", encoding="utf-8").write("\n".join(lines))
+    # -shared: reuse Roslyn's compiler server (Unity keeps one running) instead of a cold start per compile.
+    # Relative paths in the template (Assets/Plugins, Library/…) are the template checkout's, hence its cwd.
+    # Unity's csc runs on the .NET Unity ships, so refs/engine/compile need no SDK; the SDK's csc on the SDK's dotnet
+    run = subprocess.run([DOTNET if csc is None else "dotnet", csc or CSC, *([] if output else ["-shared"]), "-nologo", "-nowarn:CS1701,CS1702", "@" + workdir + "/a.rsp"],
+                         cwd=BASE, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if cache_tmp and run.returncode == 0 and os.path.isfile(out) and os.path.getsize(out):
+        cache_path = f"{cache_dir}/{key}-{hashlib.sha256(open(out, 'rb').read()).hexdigest()}.dll"
+        os.replace(out, cache_path)
+        FRESH[name] = cache_path
+    if cache_tmp:
+        shutil.rmtree(cache_tmp)
+    return run.returncode == 0, run.stdout
+
+
+def compile_full(name, drop_refs=(), drop_engine=False):
+    """Returns (ok, [error lines]); ok is None when the template has no rsp for the assembly."""
+    ok, stdout = compile_run(name, drop_refs, drop_engine)
+    return ok, csc_errors(stdout)
+
+
+def prune_refs(days=14):
+    """The ref cache is every checkout's: an entry no compile used for two weeks goes, and what a killed compile left."""
+    cache_dir, now = os.path.join(platform.cache_path("kit-asm"), "ref"), time.time()
+    entries = glob.glob(f"{glob.escape(cache_dir)}/*")  # also expire files from the old flat cache
+    for entry in entries:
+        if os.path.islink(entry):
+            continue
+        if re.fullmatch(r"[0-9a-f]{2}", os.path.basename(entry)) and os.path.isdir(entry):
+            entries.extend(glob.glob(os.path.join(glob.escape(entry), "*")))
+            continue
+        try:
+            age = now - os.path.getmtime(entry)
+            if os.path.isdir(entry) and age > 86400:
+                shutil.rmtree(entry, ignore_errors=True)
+            elif os.path.isfile(entry) and age > days * 86400:
+                os.remove(entry)
+        except OSError:
+            pass  # another run took it first
+
+
+def assembly_closure(names):
+    closure, stack = set(), list(names)
+    while stack:
+        name = stack.pop()
+        if name not in closure:
+            closure.add(name)
+            stack += DEPS.get(name, set()) & OURS.keys()
+    return closure
+
+
+def rebuild(names):
+    """Compile ref-only, in dependency order, every assembly of ours the named ones reach, so their
+    references are this checkout's API, not the template's. One that fails leaves its template ref.dll."""
+    closure = assembly_closure(names)
+    say(f"⏳ Prepare reference DLLs 0/{len(closure)} · including dependencies")
+    os.makedirs(f"{TMP}/ref", exist_ok=True)
+    prune_refs()
+    started, done, failed, new = time.time(), set(), [], []
+    with cf.ThreadPoolExecutor(JOBS) as pool:
+        while len(done) < len(closure):
+            # an asmdef cycle (Unity refuses it) would leave no level: build the rest as it is
+            level = sorted(name for name in closure - done if DEPS[name] & closure <= done) or sorted(closure - done)
+            for name, (ok, _) in zip(level, pool.map(lambda name: compile_run(name, refonly=True), level)):
+                if ok:
+                    FRESH.setdefault(name, f"{TMP}/ref/{name}.dll")
+                else:
+                    (new if ok is None else failed).append(name)
+            done |= set(level)
+    say(f"{'!' if failed or new else '✓'} Prepare reference DLLs {len(done)}/{len(closure)} · ready {len(closure.intersection(FRESH))}"
+        + (f" · {len(new)} new, no rsp: {', '.join(map(short, new))}" if new else "")
+        + (f" · {len(failed)} do not compile, their template ref.dll is used" if failed else "") + f" · {time.time() - started:.0f} s")
+
+
+def template_note():
+    return "" if BASE == REPO else f" · flags from {BASE}"
+
+
+def no_rsp():
+    return f"no rsp in {BASE}/Library — a new assembly Unity has not compiled there yet"
+
+
+def csc_errors(stdout):
+    """The error lines without their location; CS0006 and other command-line errors come with none."""
+    found = (re.match(r"(?:.*\): )?error (CS\d+.*)", line) for line in stdout.split("\n"))
+    return [match.group(1) for match in found if match]
+
+
+def candidates(info, guid, check_profiles=False):
+    """Return ordinary and conditional candidates separately. Profile checks can test conditional references
+    even when their namespaces or type names appear in the source."""
+    sources = {name: scripts(entry["dir"]) for name, entry in info.items()}
+    type_re = re.compile(r"\b(?:class|struct|interface|enum|record|delegate\s+[\w<>\[\],\.\?]+)\s+(\w+)")
+    namespace_re = re.compile(r"^\s*namespace\s+([\w\.]+)", re.M)
+    types, namespaces, words, usings, conditional = {}, {}, {}, {}, set()
+    for name in info:
+        texts = [open(path, encoding="utf-8-sig", errors="ignore").read() for path in sources[name]]
+        if any(map(has_if, texts)):
+            conditional.add(name)
+        text = "\n".join(texts)
+        types[name] = set(type_re.findall(text))
+        namespaces[name] = set(namespace_re.findall(text))
+        words[name] = set(re.findall(r"\w+", text))
+        usings[name] = set(re.findall(r"using\s+(?:static\s+)?(?:\w+\s*=\s*)?([\w\.]+)\s*;", text))
+    foreign = {name: directory for _, name, directory in reversed(foreign_asmdefs()) if name not in info}
+    for ref in {ref for entry in info.values() for ref in entry["d"].get("references", [])}:
+        ref = guid.get(ref[5:], ref) if ref.startswith("GUID:") else ref
+        if ref in foreign and ref not in types:
+            text = "\n".join(open(path, encoding="utf-8-sig", errors="ignore").read() for path in own_sources(foreign[ref]))
+            # namespaces only: a package's type names, comments included, collide with ordinary words
+            types[ref], namespaces[ref] = set(), set(namespace_re.findall(text))
+    out, held = {}, {}
+    for name, entry in info.items():
+        if not sources[name]:
+            continue
+        for reference in entry["d"].get("references", []):
+            ref = guid.get(reference[5:]) if reference.startswith("GUID:") else reference
+            # a package has no -r: line to drop unless Unity compiled it from an asmdef into Library/Bee
+            if ref in TEST_RUNNER or ref not in info and (ref not in foreign or not os.path.exists(f"{DAG}/{ref}.ref.dll")):
+                continue
+            # our assembly with no types tells nothing; a package not named in a using is left to the compiler
+            used = (bool(types[ref] & words[name])
+                    or any(using == ns or using.startswith(ns + ".") for ns in namespaces[ref] for using in usings[name])
+                    or (ref in info and not (types[ref] or namespaces[ref])))
+            if not used or (check_profiles and name in conditional):
+                (held if name in conditional else out).setdefault(name, []).append(ref)
+    return out, held
+
+
+def fingerprint(only, profiles=False):
+    """Everything the result depends on: the sources Unity compiles (from the disk: git-ignored ones too), every
+    asmdef, asmref and .meta under Assets and Packages, the plugin DLLs, Unity's rsp/ref.dll, this script, the
+    name filter."""
+    # .asmdef, .asmref and their .meta, ours, plugins' and embedded packages': the GUIDs references resolve by
+    files = on_disk("Assets/**/*.cs") + on_disk("Packages/**/*.cs") + on_disk("Assets/**/*.asm?ef*") + on_disk("Packages/**/*.asm?ef*")
+    files += on_disk("Assets/**/*.dll") + on_disk("Packages/**/*.dll")  # plugins the rsp files reference
+    files += ["Packages/manifest.json", "Packages/packages-lock.json", "ProjectSettings/ProjectVersion.txt",
+              os.path.join(os.path.dirname(os.path.realpath(__file__)), "RequiredUsings.cs")]
+    files += glob.glob(DAG + "/*.rsp") + glob.glob(DAG + "/*.ref.dll") + [os.path.realpath(__file__)]
+    files.extend(path for path in (CSC, DOTNET) if path and os.path.isfile(path))
+    for name in assembly_closure(only) if profiles else ():
+        for rsp in profile_rsps(name):
+            files.extend((rsp, rsp + "2"))
+            for line in (read(rsp) or b"").decode("utf-8-sig", "replace").splitlines():
+                path = profile_input(line.replace("\\", "/"))
+                if path:
+                    files.append(os.path.join(REPO, path))
+    digest = hashlib.sha1(repr(only).encode())
+    for path in sorted(set(files)):
+        try:
+            stat = os.stat(path)
+        except OSError:  # deleted since the listing
+            continue
+        identity = file_sha(path) if os.name == "nt" else (stat.st_ino, stat.st_ctime_ns)
+        digest.update(f"{path}\0{stat.st_mtime_ns}\0{stat.st_size}\0{identity}\n".encode())
+    return digest.hexdigest()
+
+
+def read_cache():
+    """{name filter: its last result}, so a filtered run does not evict the full scan."""
+    try:
+        cache = json.load(open(CACHE, encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {slot: entry for slot, entry in cache.items() if isinstance(entry, dict) and "key" in entry}
+
+
+CACHE_SLOTS = 20  # a slot per name filter and per set of assemblies a branch touches: the oldest go
+
+
+def write_cache(cache):
+    os.makedirs(os.path.dirname(CACHE), exist_ok=True)  # a worktree that never had Unity has no Library
+    temp = f"{CACHE}.{os.getpid()}"
+    with open(temp, "w", encoding="utf-8") as stream:  # then a rename: a run stopped mid-write, or one beside it, never reads half a file
+        json.dump(dict(list(cache.items())[-CACHE_SLOTS:]), stream)
+    os.replace(temp, CACHE)
+
+
+CHANGED = "! the sources or Library/Bee changed during the run (Unity compiling?)"
+
+
+def cache_result(cache, slot, entry, before, after):
+    """Save the result, unless its inputs changed while it ran (before/after: their fingerprint at the start and
+    now): Unity still compiling, after a merge say, rewrites Library/Bee under the run. The result then comes
+    from a mix of the two: say so. (An edit checks the fingerprint again itself, right before it writes.)"""
+    if before != after:
+        say(f"{CHANGED} · not cached, rerun to be sure")
+        return
+    cache.pop(slot, None)  # the newest last: write_cache keeps the last CACHE_SLOTS
+    cache[slot] = entry
+    write_cache(cache)
+
+
+def refs(apply, names, targets=(), interactive=False):
+    setup()
+    info, guid = load()
+    only = resolve_names(names, info)
+    say(f"kit-asm · {len(info)} asmdef · csc {unity_version()} · {JOBS} threads" + template_note())
+    key = fingerprint(only)
+    cache = read_cache()
+    entry = cache.get(repr(only), {})
+    cached = entry.get("key") == key
+    if not cached:
+        rebuild(only or list(info))
+        final, skipped, held = scan(info, guid, only)
+        entry = dict(key=key, final=final, skipped=skipped, held=held)
+        cache_result(cache, repr(only), entry, key, fingerprint(only))
+    final, skipped, held = entry["final"], entry["skipped"], entry.get("held", {})
+    if targets:
+        final, held = ({name: kept for name, unused in found.items()
+                        if (kept := [ref for ref in unused if ref in targets or short(ref) in targets])} for found in (final, held))
+    missing = missing_refs({name: info[name] for name in (only or info)}, guid)
+    if targets:
+        missing = {name: kept for name, found in missing.items() if (kept := [ref for ref in found if ref in targets or short(ref) in targets])}
+    dead = sum(map(len, missing.values()))
+
+    say(f"{'!' if skipped else '✓'} {plural(sum(map(len, final.values())), 'unused ref')} in {assemblies(len(final))}"
+        + (f" · {dead} missing" if dead else "")
+        + (f" · only {', '.join(targets)}" if targets else "")
+        + (f" · skipped {len(skipped)}" if skipped else "")
+        + (" · cached" if cached else "") + f" · {fmt(time.time() - T0)}")
+    for name, unused in sorted(final.items(), key=lambda item: (-len(item[1]), item[0])):
+        print(f"{short(name)} · {len(unused)}")
+        for ref in sorted(map(short, unused)):
+            print("    " + ref)
+    print_held(held)
+    if skipped:
+        print(f"skipped · {len(skipped)}")
+        for name, reason in sorted(skipped.items()):
+            print(f"    {short(name)} — {reason[:110]}")
+    empty = sorted(name for name in (only or info) if not scripts(info[name]["dir"]))
+    if empty:
+        print(f"no scripts · {len(empty)} · Unity compiles nothing for them, their asmdef can go")
+        for name in empty:
+            print("    " + short(name))
+    if missing:
+        holders = collections.defaultdict(list)
+        for name, found in missing.items():
+            for ref in found:
+                holders[ref].append(short(name))
+        print(f"missing · {len(holders)} · references to assemblies that no longer exist" + ("" if apply else ", --apply drops them"))
+        for ref, names_ in sorted(holders.items()):
+            print(f"    {ref} · {len(names_)}: {', '.join(sorted(names_))}")
+    removals = {name: final.get(name, []) + missing.get(name, []) for name in set(final) | set(missing)}
+    if interactive and not apply and any(removals.values()):
+        apply = confirm("Remove these references?")
+    if apply and removals and fingerprint(only) != key:  # changed during the run, or since the cached result
+        die(f"{CHANGED} · nothing edited, rerun")
+    not_edited = apply_removals(info, guid, removals) if apply else []
+    edited = [info[name]["path"] for name in removals if info[name]["path"] not in not_edited] if apply else []
+    unverified = bool(edited) and not verify_edits(edited)
+    JSON_RESULT.update(unused=final, missing=missing, held=held, skipped=skipped, empty=empty, cached=cached, applied=apply, edited=[] if unverified else edited, not_edited=not_edited, verified=(not unverified) if edited else None)
+    sys.exit(1 if skipped or not_edited or unverified else 0)
+
+
+def print_held(held):
+    """Conditional references awaiting verification."""
+    if held:
+        print(f"References kept · incomplete #if verification in {assemblies(len(held))}")
+        for name, refs_ in sorted(held.items()):
+            print(f"    {short(name)}: {', '.join(sorted(map(short, refs_)))}")
+
+
+def missing_refs(info, guid):
+    """{assembly: [its references that name no asmdef here]}: a GUID no .meta has, or an unknown name.
+    Unity skips them silently, so they are dead weight, and removing them changes no compile. A name is
+    checked against every asmdef loaded (OURS): a new one with no .meta yet needs no GUID to be named."""
+    known = set(guid.values()) | set(OURS) | {name for _, name, _ in foreign_asmdefs()}
+    found = {}
+    for name, entry in info.items():
+        dead = [ref for ref in entry["d"].get("references", [])
+                if (ref[5:] not in guid if ref.startswith("GUID:") else ref not in known)]
+        if dead:
+            found[name] = dead
+    return found
+
+
+def checked_missing_refs(info, guid, targets, held):
+    missing = missing_refs({name: info[name] for name in targets}, guid)
+    for name in list(missing):
+        if any(has_if(read(path).decode("utf-8-sig", "replace")) for path in scripts(info[name]["dir"])):
+            held[name] = sorted(set(held.get(name, [])) | set(missing.pop(name)))
+    return missing
+
+
+def profile_rsps(name):
+    return sorted(glob.glob(os.path.join(glob.escape(REPO), "Library", "Bee", "artifacts", "*.dag",
+                                         glob.escape(name) + ".rsp")))
+
+
+def profile_input(line):
+    match = re.fullmatch(r'[-/](?:r|reference|a|analyzer|additionalfile):"([^"]+)"', line, re.I)
+    return match[1] if match else None
+
+
+def profile_parts(rsp, name, rebuilt=None):
+    """Read Unity's own per-target inputs. Unknown flags or a stale assembly definition cannot prove an edit."""
+    flags, sources, refs, defines = [], [], {}, set()
+    if rebuilt is None:
+        rebuilt = {}
+    if (read(rsp + "2") or b"").strip():
+        return None
+    raw = read(rsp)
+    if not raw:
+        return None
+    for line in raw.decode("utf-8-sig", "replace").replace("\\", "/").splitlines():
+        if not line or line.startswith(("-out:", "-refout:")):
+            continue
+        if line.startswith('"') and line.endswith('.cs"'):
+            sources.append(os.path.abspath(line[1:-1]))
+            continue
+        path = profile_input(line)
+        if path is not None:
+            if not os.path.isfile(path):
+                return None
+            bee = BEE_REF.fullmatch(line)
+            if bee:
+                dependency = bee[1]
+                if dependency in OURS:
+                    # Unity's ref.dll can predate the current sources. Compile the dependency for this target.
+                    dep_rsp = os.path.join(os.path.dirname(rsp), dependency + ".rsp")
+                    if dependency not in rebuilt:
+                        rebuilt[dependency] = None  # cycles have no verified build
+                        parts = profile_parts(dep_rsp, dependency, rebuilt)
+                        if parts:
+                            dll = os.path.join(tempfile.mkdtemp(dir=TMP), dependency + ".dll")
+                            ok, _ = compile_run(dependency, parts=parts[:2], extra=["-refonly"], output=dll)
+                            if ok:
+                                rebuilt[dependency] = dll
+                    if not rebuilt[dependency]:
+                        return None
+                    line = f'-r:"{rebuilt[dependency]}"'
+                refs[line] = bee[1]
+            elif re.match(r"^[-/](?:r|reference):", line, re.I) and path.lower().endswith(".dll"):
+                # An alternate spelling/alias of a direct reference must not survive a trial removal.
+                if os.path.basename(path)[:-4].removesuffix(".ref") in DEPS[name]:
+                    return None
+        elif not PLAIN_FLAGS.match(line) or any(char.isspace() for char in line):
+            return None
+        if line.startswith("-define:"):
+            defines.update(re.split("[;,]", line[8:]))
+        flags.append(line)
+    if {os.path.normcase(os.path.realpath(s)) for s in sources} != {os.path.normcase(os.path.realpath(s)) for s in scripts(OURS[name])}:
+        return None
+    if not DEPS[name] <= set(refs.values()) or set(refs.values()) - DEPS[name] - AUTO_REFS:
+        return None
+    return flags, sources, refs, defines
+
+
+def check_profile_removals(name, refs):
+    """Keep a cumulative removal only when every available Editor and Player DLL stays byte-identical."""
+    if BASE != REPO:
+        return [], refs
+    profiles = []
+    kinds = set()
+    directory = tempfile.mkdtemp(dir=TMP)
+    output = os.path.join(directory, name + ".dll")
+
+    def signature(parts, drop):
+        flags, sources, references, _ = parts
+        flags = [line for line in flags if references.get(line) not in drop]
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(output)
+        ok, _ = compile_run(name, parts=(flags, sources), extra=["-deterministic+"], output=output)
+        return file_sha(output) if ok else None
+
+    for rsp in profile_rsps(name):
+        parts = profile_parts(rsp, name)
+        if parts is None:
+            return [], refs
+        editor = "UNITY_EDITOR" in parts[3]
+        player_dag = bool(re.search(r"P(?:Dbg)?\.dag$", os.path.dirname(rsp)))
+        if player_dag == editor:
+            return [], refs
+        kinds.add(editor)
+        profiles.append(parts)
+    if kinds != {True, False}:
+        return [], refs
+    baselines = [signature(parts, set()) for parts in profiles]
+    if not all(baselines):
+        return [], refs
+    kept = []
+    for ref in refs:
+        drop = set(kept + [ref])
+        if all(signature(parts, drop) == baseline for parts, baseline in zip(profiles, baselines)):
+            kept.append(ref)
+    return kept, []
+
+
+def scan(info, guid, only, check_profiles=False):
+    """({assembly: [unused references]}, {skipped assembly: why}, {assembly with #if: [references not checked]})."""
+    started = time.time()
+    say("⏳ Find reference candidates")
+    cand, conditional = ({name: found for name, found in each.items() if not only or name in only} for each in candidates(info, guid, check_profiles))
+    cand.update(conditional)
+    say(f"✓ Find reference candidates · found {plural(sum(map(len, cand.values())), 'reference')} in {assemblies(len(cand))}"
+        + f" · {time.time() - started:.0f} s")
+    skipped = {}
+    with cf.ThreadPoolExecutor(JOBS) as pool:
+        names = list(cand)
+        baseline = run_all(pool, compile_full, names, "Compile assemblies with original references", lambda result: result[0] is False, "failed")
+        for name, (ok, errors) in zip(names, baseline):
+            if ok is None:
+                skipped[name] = no_rsp()
+            elif not ok:
+                skipped[name] = errors[0] if errors else "does not compile unmodified"
+        todo = [(name, ref) for name in cand if name not in skipped for ref in cand[name]]
+        unused = run_all(pool, lambda pair: compile_run(pair[0], [pair[1]])[0], todo, "Test individual reference removals", lambda ok: ok, "compile without reference")
+        final, held = {}, {}
+        for (name, ref), ok in zip(todo, unused):
+            if ok:
+                (held if name in conditional else final).setdefault(name, []).append(ref)
+
+        def settle(item):  # removals interact (CS0012): keep the greedy subset that still compiles together
+            name, found = item
+            if compile_run(name, found)[0]:
+                return name, found
+            kept = []
+            for ref in found:
+                if compile_run(name, kept + [ref])[0]:
+                    kept.append(ref)
+            return name, kept
+
+        settled = run_all(pool, settle, final.items(), "Test combined reference removals per assembly",
+                          lambda pair: len(pair[1]) < len(final[pair[0]]), "assemblies needing fewer removals")
+        final = {name: found for name, found in settled if found}
+        if check_profiles and held:
+            names = list(held)
+            results = run_all(pool, lambda name: check_profile_removals(name, held[name]), names,
+                              "Compare Editor and Player DLLs", lambda pair: bool(pair[0]), "assemblies with safe removals")
+            held = {}
+            for name, (safe, unverified) in zip(names, results):
+                if safe:
+                    final[name] = safe
+                if unverified:
+                    held[name] = unverified
+    return final, skipped, held
+
+
+def strip_refs(text, drop):
+    """The .asmdef text without the reference lines in drop — or None when exactly those could not be
+    removed (a references array written on one line, the same value in another array such as
+    defineConstraints), so the caller never writes a file it did not fix."""
+    before = json.loads(text)
+    want = dict(before, references=[ref for ref in before["references"] if ref not in drop]) if "references" in before else before
+    kept = "".join(line + end for line, end in split_lines(text) if line.strip().strip(",").strip('"') not in drop)
+    kept = re.sub(r",(\s*\])", r"\1", kept)
+    try:
+        return kept if json.loads(kept) == want else None
+    except ValueError:
+        return None
+
+
+def apply_removals(info, guid, final):
+    """Edits the .asmdef files; returns the paths it had to leave alone."""
+    not_edited = []
+    for name, unused in final.items():
+        path = info[name]["path"]
+        raw = open(path, "rb").read()
+        text = strip_refs(raw.decode("utf-8-sig"), {f"GUID:{value}" for value, ref in guid.items() if ref in unused} | set(unused))
+        if text is None:
+            not_edited.append(path)
+            continue
+        write_edit(path, raw, text)
+    say(f"{'!' if not_edited else '✓'} wrote {len(final) - len(not_edited)} .asmdef")
+    if not_edited:
+        print(f"not edited, references are not one per line · {len(not_edited)}")
+        for path in not_edited:
+            print("    " + os.path.basename(path))
+    return not_edited
+
+
+def engine(names, targets=()):
+    """Which assemblies compile without engine references, and which types block the others."""
+    setup()
+    info, _ = load()
+    checked = resolve_names(names, info) if names else [
+        name for name, entry in sorted(info.items())
+        if not (entry["d"].get("noEngineReferences") or entry["d"].get("includePlatforms") == ["Editor"]
+                or entry["d"].get("defineConstraints"))]
+    checked = [name for name in checked if scripts(info[name]["dir"])]
+    rebuild(checked)
+    with cf.ThreadPoolExecutor(JOBS) as pool:
+        results = run_all(pool, lambda name: compile_full(name, drop_engine=True), checked, "engine",
+                          lambda result: result[0], "engine-free")
+    found = [name for name, (ok, _) in zip(checked, results) if ok]
+    held = {name: engine_blockers(errors) for name, (ok, errors) in zip(checked, results) if ok is False}
+    if targets:
+        held = {name: ({type_: n for type_, n in uses.items() if type_ in targets},
+                       {type_: n for type_, n in api.items() if type_ in targets}, 0)
+                for name, (uses, api, _) in held.items()}
+        held = {name: blockers for name, blockers in held.items() if blockers[0] or blockers[1]}
+    say(f"{'✓' if found else '·'} {len(found)} of {assemblies(len(checked))} compile without UnityEngine"
+        + f" · {len(held)} blocked" + (f" · only {', '.join(targets)}" if targets else "")
+        + f" · {fmt(time.time() - T0)}")
+    if not targets:
+        for name in found:
+            print("    " + short(name))
+    JSON_RESULT.update(checked=checked, engine_free=found, blocked={name: {"uses": uses, "api": api, "other_errors": other} for name, (uses, api, other) in held.items()}, no_response=[name for name, (ok, _) in zip(checked, results) if ok is None])
+    if not held:
+        sys.exit(1 if JSON_RESULT["no_response"] else 0)
+    reach = collections.Counter(type_ for uses, api, _ in held.values() for type_ in set(uses) | set(api))
+    print(f"blockers · {len(reach)} — how many of the blocked assemblies each engine type reaches")
+    for type_, count in sorted(reach.items(), key=lambda item: (-item[1], item[0])):
+        print(f"    {count:>3} {type_}")
+    print(f"blocked · {len(held)} — engine types the sources use, those reached through an API, other errors")
+    closest = sorted(held.items(), key=lambda item: (sum(item[1][0].values()) + sum(item[1][1].values()), item[0]))
+    for name, (uses, api, other) in closest:
+        print(f"{short(name)} · {len(set(uses) | set(api))}")
+        for label, types in (("uses", uses), ("through an API", api)):
+            if types:
+                print(f"    {label} " + ", ".join(f"{type_} ×{count}" for type_, count in sorted(types.items(), key=lambda item: (-item[1], item[0]))))
+        if other:
+            print(f"    other errors {other}")
+
+    sys.exit(1 if JSON_RESULT["no_response"] else 0)
+
+
+def engine_blockers(errors):
+    """({engine type the sources name: errors}, {engine type an API exposes: errors}, other errors) from a
+    compile without UnityEngine: CS0246/CS0234 name a type that is not there, CS0012 one another assembly
+    hands over; the rest follows from those."""
+    uses, api, other = collections.Counter(), collections.Counter(), 0
+    for error in errors:
+        if match := re.match(r"CS0246: The type or namespace name '([^']+)'", error):
+            uses[match.group(1)] += 1
+        elif match := re.match(r"CS0234: The type or namespace name '([^']+)' does not exist in the namespace '([^']+)'", error):
+            uses[f"{match.group(2)}.{match.group(1)}"] += 1
+        elif match := re.match(r"CS0012: The type '([^']+)'", error):
+            api[match.group(1)] += 1
+        else:
+            other += 1
+    return dict(uses), dict(api), other
+
+
+def cached_unused():
+    """{assembly: references the saved refs results found unused}, merged over every name filter run."""
+    unused = collections.defaultdict(set)
+    for entry in read_cache().values():
+        for name, refs_ in entry.get("final", {}).items():
+            unused[name].update(refs_)
+    return unused
+
+
+def core_graph(info, guid):
+    """{assembly: [referenced assembly names]} for our assemblies, in .asmdef order; package GUIDs resolved where
+    the package is on disk (load() maps them), otherwise left as GUID:… — still a block."""
+    return {name: [guid.get(ref[5:], ref) if ref.startswith("GUID:") else ref for ref in entry["d"].get("references", [])]
+            for name, entry in info.items()}
+
+
+def core_blockers(graph, flagged):
+    """{assembly: {blocker: shortest chain from the assembly}}; empty dict = core all the way down.
+    A blocker is a reference that is not one of ours with noEngineReferences (or is unknown)."""
+    result = {}
+    for start in graph:
+        blockers, seen, queue = {}, {start}, collections.deque([(start, ())])
+        while queue:
+            name, chain = queue.popleft()
+            for ref in graph.get(name, []):
+                if ref in seen or ref in TEST_RUNNER:
+                    continue
+                seen.add(ref)
+                if ref in flagged:
+                    queue.append((ref, chain + (ref,)))
+                else:
+                    blockers[ref] = chain
+        result[start] = blockers
+    return result
+
+
+def blocker(ref):
+    """A blocker's name; a GUID that load() could not map is an asmdef that no longer exists."""
+    return short(ref) + (" (missing)" if ref.startswith("GUID:") else "")
+
+
+def core(names, targets=()):
+    """Report, per noEngineReferences assembly (or per named one), whether its whole reference tree is
+    ours and flagged; list the blockers, direct ones first, then the chain each transitive one comes in by.
+    With targets, only those blockers and the assemblies they hold."""
+    info, guid = load()
+    graph = core_graph(info, guid)
+    flagged = {name for name, entry in info.items() if entry["d"].get("noEngineReferences")}
+    checked = resolve_names(names, info) if names else sorted(flagged)
+    blockers = core_blockers(graph, flagged)
+    good = [name for name in checked if not blockers[name]]
+    if targets:
+        blockers = {name: {ref: chain for ref, chain in found.items() if ref in targets or short(ref) in targets}
+                    for name, found in blockers.items()}
+    unused = cached_unused()
+    bad = [name for name in checked if blockers[name]]
+    say(f"{'✓' if not bad else '!'} {len(good)} of {len(checked)} {'named' if names else 'noEngineReferences'} {'assembly' if len(checked) == 1 else 'assemblies'}"
+        f" are core all the way down · {len(bad)} blocked" + (f" · only {', '.join(targets)}" if targets else "")
+        + f" · {fmt(time.time() - T0)}")
+    for name in good if not targets else []:
+        print("    " + short(name))
+    if bad:
+        reach = collections.Counter(ref for name in bad for ref in blockers[name])
+        print(f"blockers · {len(reach)} — how many of the blocked assemblies each one reaches")
+        for ref, count in sorted(reach.items(), key=lambda item: (-item[1], item[0])):
+            print(f"    {count:>3} {blocker(ref)}")
+        print(f"blocked · {len(bad)} — direct blockers, then transitive ones with the reference chain")
+        for name in bad:
+            direct = sorted(blocker(ref) + (" (unused)" if ref in unused.get(name, ()) else "")
+                            for ref, chain in blockers[name].items() if not chain)
+            via = sorted((blocker(ref), " → ".join(map(short, chain))) for ref, chain in blockers[name].items() if chain)
+            print(f"{short(name)} · {len(blockers[name])}")
+            if direct:
+                print("    " + ", ".join(direct))
+            for ref, chain in via:
+                print(f"    {ref}  via {chain}")
+        if any(ref in unused.get(name, ()) for name in bad for ref, chain in blockers[name].items() if not chain):
+            print("(unused) = dead reference at the last `refs` run, may be stale · run `refs` to refresh")
+    if not names and not targets:
+        candidates_ = sorted(name for name in graph if name not in flagged and not blockers[name])
+        if candidates_:
+            print(f"not flagged, every reference core · {len(candidates_)} — `engine` tells whether the sources are too")
+            for name in candidates_:
+                print("    " + short(name))
+    JSON_RESULT.update(checked=checked, core=good, blocked={name: blockers[name] for name in bad}, unused={name: sorted(unused.get(name, ())) for name in bad}, candidates=sorted(name for name in graph if name not in flagged and not blockers[name]) if not names and not targets else [])
+    sys.exit(1 if bad and not targets else 0)  # with --only it answers a question, it is no gate
+
+
+def sdk_roslyn():
+    """(csc.dll, [CodeStyle analyzer dlls]) from the newest .NET SDK: Unity's csc is too old to load IDE0005."""
+    try:
+        run = subprocess.run(["dotnet", "--list-sdks"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        die("no `dotnet` on PATH — usings needs a .NET SDK for the IDE0005 analyzer")
+    sdks = re.findall(r"^(\S+) \[(.+)\]$", run.stdout, re.M)
+    if not sdks:
+        die("no .NET SDK (`dotnet --list-sdks` is empty) — usings needs one for the IDE0005 analyzer")
+    version, base = max(sdks, key=lambda sdk: [int(part) for part in re.findall(r"\d+", sdk[0])])
+    style = f"{base}/{version}/Sdks/Microsoft.NET.Sdk/codestyle/cs"
+    return version, f"{base}/{version}/Roslyn/bincore/csc.dll", [f"{style}/Microsoft.CodeAnalysis.CodeStyle.dll",
+                                                                  f"{style}/Microsoft.CodeAnalysis.CSharp.CodeStyle.dll"]
+
+
+def unused_usings(name, csc, analyzers):
+    """(ok, [(file, line)] of unnecessary using directives, [error lines]); ok is None without an rsp."""
+    workdir = tempfile.mkdtemp(dir=TMP)
+    config = workdir + "/usings.globalconfig"
+    open(config, "w", encoding="utf-8").write("is_global = true\ndotnet_diagnostic.IDE0005.severity = warning\n")
+    # IDE0005 runs only with documentation parsing on, hence -doc
+    ok, stdout = compile_run(name, csc=csc, extra=[f'-doc:"{workdir}/{name}.xml"', f'-analyzerconfig:"{config}"',
+                                                   *(f'-analyzer:"{dll}"' for dll in analyzers)])
+    own = {os.path.normpath(path) for path in scripts(OURS[name])}  # not a generated file, nor one #line names
+    return ok, [hit for hit in ide0005_lines(stdout, REPO) if hit[0] in own], csc_errors(stdout)
+
+
+def ide0005_lines(stdout, repo):
+    """[(repo-relative file, 1-based line)] from the compiler's IDE0005 warnings, each once."""
+    found = re.findall(r"^(.+?)\((\d+),\d+\): warning IDE0005\b", stdout, re.M)
+    return sorted({(platform.relative_path(os.path.join(repo, path), repo), int(line)) for path, line in found})
+
+
+def drop_lines(text, numbers):
+    """text without the 1-based lines given, each of which must be a single using directive, alone on it (one
+    of two on a line takes the other with it) — or None."""
+    lines = split_lines(text)
+    if any(number > len(lines) or not re.fullmatch(r"\s*(global\s+)?using\s[^{};]*;\s*", lines[number - 1][0])
+           for number in numbers):
+        return None
+    return "".join(line + end for index, (line, end) in enumerate(lines, 1) if index not in numbers)
+
+
+def held_using_lines(diagnostics, info):
+    # An Editor-only declaration in another file can hide a type supplied by this import in Player.
+    owners = {name for name, _, _ in diagnostics}
+    conditional = {name: conditional_sources(name, info[name]["dir"]) for name in owners}
+    verify_players = {name for name in owners - EDITOR_ONLY if conditional[name] or player_rsps(name)}
+    return {(path, line) for name, path, line in diagnostics
+            if name in verify_players or os.path.abspath(path) in conditional[name]
+            or conditional[name] and re.match(r"\s*global\s+using\b", split_lines(read(path).decode("utf-8-sig"))[line - 1][0])}
+
+
+def usings(apply, names, listing, only=(), interactive=False):
+    """Unnecessary using directives, from the IDE0005 analyzer run on Unity's exact compile: a summary by
+    directive and by assembly, the per-file lines for named assemblies, or one grep-friendly line each."""
+    global REPORT
+    if listing:
+        REPORT = sys.stderr  # --list keeps stdout to the lines themselves
+    setup()
+    info, _ = load()
+    # Unity compiles no assembly without scripts: it has no rsp to check, and nothing to report
+    checked = [name for name in (resolve_names(names, info) if names else sorted(info)) if scripts(info[name]["dir"])]
+    version, csc, analyzers = sdk_roslyn()
+    say(f"kit-asm · {len(checked)} asmdef · csc .NET SDK {version} · {JOBS} threads" + template_note())
+    key, slot = f"{fingerprint(checked, profiles=True)} {version}", f"usings {checked!r}"
+    cache = read_cache()
+    cached = cache.get(slot, {}).get("key") == key
+    if not cached:
+        rebuild(checked)
+        found, skipped = scan_usings(checked, csc, analyzers)
+        cache_result(cache, slot, dict(key=key, found=found, skipped=skipped), key, f"{fingerprint(checked, profiles=True)} {version}")
+    else:
+        found, skipped = cache[slot]["found"], cache[slot]["skipped"]
+    found = [tuple(item) for item in found]
+    text = {path: open(path, encoding="utf-8-sig", errors="ignore").read() for _, path, _ in found}
+    directive = {(path, line): split_lines(text[path])[line - 1][0].strip() for _, path, line in found}
+    if only:
+        found = [item for item in found if using_target(directive[item[1:]]) in only]
+        text = {path: text[path] for _, path, _ in found}
+    # the analyzer sees the editor's defines only: a using needed under #if UNITY_IOS looks unused here
+    kept = sorted({path for path, _ in held_using_lines(found, info)})
+    say(f"{'!' if skipped else '✓'} {plural(len(found), 'unused using')} in {plural(len(text), 'file')}"
+        + (f" · {len(kept)} held for profile verification" if kept else "")
+        + (f" · only {', '.join(only)}" if only else "")
+        + (f" · skipped {len(skipped)}" if skipped else "") + (" · cached" if cached else "") + f" · {fmt(time.time() - T0)}")
+    if listing:
+        for _, path, line in sorted(found, key=lambda item: item[1:]):
+            print(f"{path}:{line}: {directive[path, line]}" + ("  (held for profile verification)" if path in kept else ""))
+    elif names:
+        print("\n\n".join(usings_details(name, [(path, line, directive[path, line]) for owner, path, line in found
+                                                   if owner == name], info[name]["dir"], kept)
+                          for name in checked if any(owner == name for owner, _, _ in found)))
+    elif found:
+        print("\n".join(usings_summary([(short(name), directive[path, line]) for name, path, line in found], kept)))
+    if skipped:
+        say(f"skipped · {len(skipped)}")
+        for name, reason in sorted(skipped.items()):
+            say(f"    {short(name)} — {reason[:110]}")
+    editable = collections.defaultdict(list)
+    for _, path, line in found:
+        if path not in kept:
+            editable[path].append(line)
+    if interactive and not apply and any(drop_lines(text[path], set(lines)) is not None for path, lines in editable.items()):
+        apply = confirm("Remove these using directives?")
+    if apply and editable and f"{fingerprint(checked, profiles=True)} {version}" != key:  # changed during the run, or since the cached result
+        die(f"{CHANGED} · nothing edited, rerun")
+    not_edited = apply_usings(editable) if apply else []
+    edited = [path for path in editable if path not in not_edited] if apply else []
+    unverified = bool(edited) and not verify_edits(edited)
+    JSON_RESULT.update(findings=[{"assembly": owner, "path": path, "line": line, "directive": directive[path, line], "held": path in kept} for owner, path, line in found], skipped=skipped, cached=cached, applied=apply, edited=[] if unverified else edited, not_edited=not_edited, verified=(not unverified) if edited else None)
+    sys.exit(1 if skipped or not_edited or unverified else 0)
+
+
+def using_target(directive):
+    """What a using directive names: the namespace, the type of a using static, the target of an alias."""
+    match = re.fullmatch(r"\s*(?:global\s+)?using\s+(?:static\s+)?(?:\w+\s*=\s*)?([\w\.]+)\s*;.*", directive)
+    return match.group(1) if match else None
+
+
+def scan_usings(checked, csc, analyzers, files=None):
+    """([(assembly, file, line)] of unnecessary usings, {skipped assembly: why}). files: the ones the caller
+    reports, so the progress counts only the assemblies with an unnecessary using there."""
+    # #line renumbers lines, or hands them to another file: the analyzer's file:line would point at the wrong using
+    lined = {name: "#line in its scripts: the analyzer's line numbers do not point at the file's lines" for name in checked
+             if any(has_directive(open(path, encoding="utf-8-sig", errors="ignore").read(), "line") for path in scripts(OURS[name]))}
+    checked = [name for name in checked if name not in lined]
+    with cf.ThreadPoolExecutor(JOBS) as pool:
+        results = run_all(pool, lambda name: unused_usings(name, csc, analyzers), checked, "Check assemblies for unused imports",
+                          lambda result: any(files is None or path in files for path, _ in result[1]))
+    found, skipped = [], dict(lined)
+    for name, (ok, lines, errors) in zip(checked, results):
+        if ok is None:
+            skipped[name] = no_rsp()
+        elif not ok:
+            skipped[name] = errors[0] if errors else "does not compile unmodified"
+        found += [(name, path, line) for path, line in lines]
+    return found, skipped
+
+
+def header_usings(lines):
+    """Only whole, local imports in a declaration header; never match text inside a method or literal."""
+    block_comment = False
+    for index, (line, _) in enumerate(lines):
+        stripped = line.strip()
+        if block_comment or stripped.startswith("/*"):
+            if "*/" in stripped:
+                block_comment = False
+                if stripped.split("*/", 1)[1].strip():
+                    break
+            else:
+                block_comment = True
+            continue
+        if not stripped or stripped.startswith("//"):
+            continue
+        if re.fullmatch(r"using\s+(?:static\s+|@?\w+\s*=\s*)?(?:global::)?@?\w+(?:\.@?\w+)*;", stripped):
+            yield index
+        elif not re.fullmatch(r"(?:global using|extern alias|namespace)\s+[\w.]+\s*[;{]?|\{|#nullable\s+\w+", stripped):
+            break
+
+
+def compile_signature(name, parts, directory):
+    dll = os.path.join(directory, name + ".dll")
+    xml = os.path.join(directory, name + ".xml")
+    ok, stdout = compile_run(name, parts=parts, output=dll, extra=["-deterministic+", "-debug-", f'-doc:"{xml}"'])
+    if ok:
+        binary, docs = file_sha(dll), file_sha(xml)
+        if binary and docs:
+            return binary, docs, sorted(stdout.splitlines())
+
+
+def required_usings_analyzer(directory):
+    """Build against the running compiler's own Roslyn API and runtime assemblies, without NuGet."""
+    compiler = os.path.dirname(CSC)
+    config = read(os.path.join(compiler, "csc.runtimeconfig.json"))
+    if not config:
+        return None
+    try:
+        framework = json.loads(config)["runtimeOptions"]["tfm"].removeprefix("net")
+    except (ValueError, KeyError, AttributeError, TypeError):
+        return None
+    runtimes = subprocess.run([DOTNET, "--list-runtimes"], capture_output=True, text=True)
+    matches = re.findall(rf"^Microsoft\.NETCore\.App ({re.escape(framework)}\.\d+) \[(.+)\]$", runtimes.stdout, re.M)
+    if not matches:
+        return None
+    version, base = max(matches, key=lambda m: int(m[0].split(".")[-1]))
+    runtime = os.path.join(base, version)
+    refs = [os.path.join(runtime, lib + ".dll") for lib in
+            ("System.Private.CoreLib", "System.Runtime", "System.Collections", "System.Collections.Immutable", "System.Linq", "System.Threading")]
+    refs += [os.path.join(compiler, lib + ".dll") for lib in ("Microsoft.CodeAnalysis", "Microsoft.CodeAnalysis.CSharp")]
+    dll = os.path.join(directory, "RequiredUsings.dll")
+    built = subprocess.run([DOTNET, CSC, "-nologo", "-target:library", "-out:" + dll, *("-r:" + ref for ref in refs),
+                            os.path.join(os.path.dirname(os.path.realpath(__file__)), "RequiredUsings.cs")], capture_output=True)
+    return dll if built.returncode == 0 else None
+
+
+def required_using_lines(name, overlay, pending, directory, analyzer):
+    if not analyzer:
+        return set(), set()
+    manifest = os.path.join(directory, "kit-asm-usings.txt")
+    with open(manifest, "w", encoding="utf-8") as stream:
+        for _, _, indices, copy, _, conditional in pending:
+            if any(char in copy for char in "\r\n\t"):
+                return set(), set()
+            stream.write("\t".join([copy, *(["conditional"] if conditional else []), *map(str, indices)]) + "\n")
+    ok, stdout = compile_run(name, parts=overlay, output=os.path.join(directory, name + ".dll"),
+                             extra=[f'-analyzer:"{analyzer}"', f'-additionalfile:"{manifest}"'])
+    if not ok:
+        return set(), set()
+    def hits(code):
+        return {(int(file), int(line)) for file, line in re.findall(rf"^warning {code}: (\d+) (\d+)\b", stdout, re.M)}
+    return hits("KITASM001"), hits("KITASM002")
+
+
+def player_rsps(name):
+    return [rsp for rsp in profile_rsps(name) if re.search(r"P(?:Dbg)?\.dag$", os.path.dirname(rsp))] if REPO else []
+
+
+def conditional_sources(name, directory):
+    directories = [directory, *(OURS[ref] for ref in assembly_closure([name]) - {name})]
+    return {os.path.abspath(p) for folder in directories for p in scripts(folder)
+            if has_if(open(p, encoding="utf-8-sig", errors="replace").read())}
+
+
+def using_profiles(name, paths):
+    parts = rsp_lines(name)
+    if not parts:
+        return []
+    if name in EDITOR_ONLY:
+        return [parts]
+    players = player_rsps(name)
+    if not players:
+        conditional = conditional_sources(name, OURS[name])
+        if any(conditional - {os.path.abspath(path)} for path in paths):
+            return []
+    profiles = [parts]
+    for rsp in players:
+        player = profile_parts(rsp, name) if BASE == REPO else None
+        if not player or "UNITY_EDITOR" in player[3]:
+            return []
+        profiles.append(player[:2])
+    return profiles
+
+
+def probe_usings(name, candidates, directory, analyzer):
+    """Try remaining imports cumulatively in private copies. Generators can observe physical paths,
+    so the caller also compares the accepted edits at their real paths before keeping them."""
+    profiles = using_profiles(name, [path for path, *_ in candidates])
+    if not profiles:
+        return []
+    flags, sources = profiles[0]
+    # An opaque response file can request reference-only output, which omits method bodies.
+    if any(re.search(r'(?:^|\s)(?:@|[-/]ref(?:only|out)\b)', flag, re.I) for flag in flags):
+        return []
+    source_paths = {os.path.normcase(os.path.realpath(s)) for s in sources}
+    copies, pending = {}, []
+    for path, raw, lines, indices in candidates:
+        source = os.path.realpath(path)
+        if os.path.normcase(source) not in source_paths:
+            continue
+        copy = os.path.join(directory, str(len(copies)), os.path.basename(path))
+        os.makedirs(os.path.dirname(copy))
+        encoding = "utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8"
+        with open(copy, "wb") as stream:
+            stream.write(raw)
+        copies[os.path.normcase(source)] = copy
+        pending.append((path, lines, indices, copy, encoding, has_if(raw.decode(encoding))))
+    if not pending:
+        return []
+    overlays = [(flags, [copies.get(os.path.normcase(os.path.realpath(path)), path) for path in sources]) for flags, sources in profiles]
+    overlay = overlays[0]
+    required, covered = required_using_lines(name, overlay, pending, directory, analyzer)
+    if all((file, index) in required or (conditional and (file, index) not in covered)
+           for file, (_, _, indices, _, _, conditional) in enumerate(pending) for index in indices):
+        return []
+    baselines = [compile_signature(name, profile, directory) for profile in overlays]
+    if not all(baselines):
+        return []
+    hits = []
+    for file, (path, lines, indices, copy, encoding, conditional) in enumerate(pending):
+        for index in indices:
+            if (file, index) in required or (conditional and (file, index) not in covered):
+                continue
+            line, end = lines[index]
+            lines[index] = "", ""
+            with open(copy, "w", encoding=encoding, newline="") as stream:
+                stream.writelines(text + newline for text, newline in lines)
+            if all(compile_signature(name, profile, directory) == before for profile, before in zip(overlays, baselines)):
+                hits.append((path, index + 1, line.strip()))
+            else:
+                lines[index] = line, end
+        # The next file must see exactly the accepted edits, even if the last trial failed.
+        with open(copy, "w", encoding=encoding, newline="") as stream:
+            stream.writelines(text + newline for text, newline in lines)
+    return hits
+
+
+def plan_remaining_usings(info, targets, files, skipped, removed):
+    home = homes(info)
+    owners = {entry["dir"]: name for name, entry in info.items()}
+    candidates = collections.defaultdict(list)
+    for path in sorted(files):
+        name = owners.get(home.get(owner_dir(path, home)))
+        if name not in targets or name in skipped or not os.path.isfile(path):
+            continue
+        raw = read(path)
+        if raw is None:
+            continue
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            continue
+        if path in removed:
+            text = drop_lines(text, set(removed[path]))
+            if text is None:
+                continue
+            raw = text.encode("utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8")
+        lines = split_lines(text)
+        if has_if(text):
+            # Roslyn confirms these are active import nodes and checks their lexical scope.
+            indices = [i for i, (line, _) in enumerate(lines)
+                       if re.fullmatch(r"\s*using\s+[^{};]+;\s*", line)]
+        else:
+            indices = list(header_usings(lines))
+        if (indices or path in removed) and not has_directive(text, "line"):
+            candidates[name].append((path, raw, lines, indices))
+    candidates = {name: group for name, group in candidates.items() if any(indices for _, _, _, indices in group)}
+    if not candidates:
+        return {}
+    count = sum(len(indices) for group in candidates.values() for _, _, _, indices in group)
+    say(f"⏳ Checking {plural(count, 'remaining import')} for safe removal in {assemblies(len(candidates))}")
+    directories = {name: tempfile.mkdtemp(dir=TMP) for name in candidates}
+    analyzer = required_usings_analyzer(TMP)
+    def probe(name):
+        return probe_usings(name, candidates[name], directories[name], analyzer)
+    with cf.ThreadPoolExecutor(JOBS) as pool:
+        results = run_all(pool, probe, candidates, "Check assemblies for safe import removals", bool)
+    return {name: hits for name, hits in zip(candidates, results) if hits}
+
+
+def original_line(path, line, removed):
+    for earlier in sorted(set(removed.get(path, ()))):
+        if earlier <= line:
+            line += 1
+    return line
+
+
+def apply_remaining_usings(plan):
+    for name, hits in plan.items():
+        directory = tempfile.mkdtemp(dir=TMP)
+        profiles = using_profiles(name, [path for path, _, _ in hits])
+        baselines = [compile_signature(name, parts, directory) for parts in profiles]
+        if not baselines or not all(baselines):
+            die(f"{name}: cannot verify the proposed using removals, rerun check")
+        by_file = collections.defaultdict(dict)
+        for path, line, directive in hits:
+            by_file[path][line] = directive
+        for path, numbers in by_file.items():
+            raw = read(path)
+            lines = split_lines(raw.decode("utf-8-sig"))
+            if any(not 1 <= i <= len(lines) or lines[i - 1][0].strip() != directive for i, directive in numbers.items()):
+                die(f"{path}: using directives changed, rerun check")
+            write_edit(path, raw, "".join(text + end for i, (text, end) in enumerate(lines, 1) if i not in numbers))
+        if any(compile_signature(name, parts, directory) != before for parts, before in zip(profiles, baselines)):
+            die(f"{name}: compiled output or diagnostics changed · {plural(restore_edits(), 'file')} put back")
+
+
+def usings_summary(found, kept, top=10):
+    """The default report: [(assembly, directive)] counted by directive and by assembly, top rows each, the
+    #if files, and where to get more."""
+    by_directive = collections.Counter(directive for _, directive in found).most_common()
+    by_assembly = collections.Counter(assembly for assembly, _ in found).most_common()
+    width = len(str(max(count for _, count in by_directive + by_assembly)))
+    out = []
+    for title, rows, noun in (("by directive", by_directive, ("directive", "directives")),
+                              ("by assembly", by_assembly, ("assembly", "assemblies"))):
+        out.append(f"{title} · {len(rows)}, the most first")
+        out += [f"    {count:>{width}}  {label}" for label, count in rows[:top]]
+        if len(rows) > top:
+            out.append(f"    · {plural(len(rows) - top, 'more ' + noun[0], 'more ' + noun[1])},"
+                       f" {plural(sum(count for _, count in rows[top:]), 'using')}")
+        out.append("")
+    if kept:
+        out.append(f"held for profile verification · {len(kept)}")
+        out += ["    " + path for path in kept[:5]]
+        if len(kept) > 5:
+            out.append(f"    · {plural(len(kept) - 5, 'more file')}, see --list")
+        out.append("")
+    out.append("details: kit-asm usings <assembly …> · every line: --list")
+    return out
+
+
+def usings_details(name, found, directory, kept):
+    """One assembly's block: a header, then its files relative to the assembly folder with their lines."""
+    files = sorted({path for path, _, _ in found})
+    out = [f"{short(name)} · {plural(len(found), 'using')} in {plural(len(files), 'file')}"]
+    for path in files:
+        lines = sorted((line, directive) for each, line, directive in found if each == path)
+        out.append(f"{platform.relative_path(path, directory)} · {len(lines)}" + ("  (held for profile verification)" if path in kept else ""))
+        out += [f"    {line:>4}  {directive}" for line, directive in lines]
+    return "\n".join(out)
+
+
+def apply_usings(found, hint=True):
+    """Removes the lines from the files; returns the paths it had to leave alone."""
+    not_edited = []
+    for path, numbers in found.items():
+        raw = open(path, "rb").read()
+        text = drop_lines(raw.decode("utf-8-sig"), set(numbers))
+        if text is None:
+            not_edited.append(path)
+            continue
+        write_edit(path, raw, text)
+    removed = sum(len(numbers) for path, numbers in found.items() if path not in not_edited)
+    done = f"removed {plural(removed, 'using')} in {plural(len(found) - len(not_edited), 'file')}"
+    say(f"! {done} · {len(not_edited)} not edited, a flagged line is not a lone using directive"
+        if not_edited else f"✓ {done}" + (" · removed usings may free references, run `refs` again" if hint else ""))
+    for path in not_edited:
+        print("    " + os.path.basename(path))
+    return not_edited
+
+
+def touched(changed, info, base=None):
+    """(our assemblies with scripts that own a changed .cs or .asmdef, the changed .cs files). Three kinds of
+    assembly vanish from the build, and every assembly here that references one (by name or GUID) no
+    longer compiles, so it comes in: one the branch deleted (its asmdef was on the base and is gone — at
+    the top or nested in another, so every deleted path is looked up there, not only one with no owner
+    here), one the branch left without a script of its own (its last .cs deleted or moved out, the
+    asmdef still there: Unity builds nothing for it), and one renamed in place (a reference by the old name or
+    the old GUID)."""
+    home = homes(info)
+    dirs = list(home)
+    routing = [path for path in changed if path.endswith(".asmref")]
+    code = [path for path in changed if path.endswith((".cs", ".asmdef", ".asmdef.meta", ".asmref"))]
+    owners = {home.get(owner_dir(path, dirs)) for path in code}
+    old_owners = base_asmref_owners(routing, base or LAST_BASE) if routing else set()
+    owners.update(info[name]["dir"] for name in old_owners if name in info)
+    targets = {name for name, entry in info.items() if entry["dir"] in owners and scripts(entry["dir"])}
+    deleted = [path for path in code if not os.path.exists(path) or owner_dir(path, dirs) is None]
+    gone = deleted_assemblies(deleted, base or LAST_BASE) if deleted else {}
+    lost_scripts = {home.get(owner_dir(path, dirs)) for path in deleted if path.endswith(".cs")}
+    emptied = {name for name, entry in info.items() if entry["dir"] in lost_scripts and not scripts(entry["dir"])}
+    emptied.update(name for name in old_owners if name in info and not scripts(info[name]["dir"]))
+    vanished = (old_owners - info.keys()) | set(gone) | {f"GUID:{value}" for value in gone.values() if value} | emptied \
+        | {f"GUID:{guid_of(info[name])}" for name in emptied if guid_of(info[name])} | renamed_assemblies(code, base or LAST_BASE)
+    if vanished:
+        targets |= {name for name, entry in info.items()
+                    if scripts(entry["dir"]) and vanished & (DEPS.get(name, set()) | set(entry["d"].get("references", [])))}
+    return sorted(targets - emptied), {path for path in changed if path.endswith(".cs")}
+
+
+def base_asmref_owners(paths, base):
+    if not base:
+        return set()
+    tree = git_paths("ls-tree", "-r", "--name-only", base, "--", "Assets", "Packages")
+    routes = {os.path.dirname(p): p for p in tree if p.endswith((".asmdef", ".asmref"))}
+    owners = set()
+    for directory in {owner_dir(path, routes) for path in paths} - {None}:
+        route = routes[directory]
+        data = json.loads(base_text(base, route).lstrip("\ufeff"))
+        owners.add(data["name"] if route.endswith(".asmdef") else data["reference"])
+    guids = {owner[5:] for owner in owners if owner.startswith("GUID:")}
+    if guids:
+        args = [arg for guid in sorted(guids) for arg in ("-e", "^guid: " + re.escape(guid) + "[[:space:]]*$")]
+        matches = subprocess.run(["git", "grep", "-l", "-z", "-E", *args, base, "--", "Assets/*.asmdef.meta", "Packages/*.asmdef.meta"],
+                                 capture_output=True, check=False)
+        if matches.returncode not in (0, 1):
+            die(matches.stderr.decode(errors="replace"))
+        for match in os.fsdecode(matches.stdout).split("\0"):
+            if match:
+                path = match.removeprefix(base + ":")
+                owners.add(json.loads(base_text(base, path[:-5]).lstrip("\ufeff"))["name"])
+    return owners
+
+
+def guid_of(entry):
+    """The GUID of an assembly here, from its .asmdef's .meta; None without one."""
+    try:
+        match = re.search(r"guid: (\w+)", open(entry["path"] + ".meta", encoding="utf-8-sig").read())
+    except (KeyError, OSError):
+        return None
+    return match.group(1) if match else None
+
+
+def base_text(base, path):
+    """The file as it is on the base commit; '' when it was not there."""
+    return subprocess.run(["git", "show", f"{base}:{path}"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+
+
+def renamed_assemblies(paths, base):
+    """What a reference may still name that the branch took away in place, the asmdef kept: the old "name" of
+    one renamed (no other asmdef taking it), the old GUID of an .asmdef.meta rewritten or deleted (Unity then
+    makes a new one) — a reference by it no longer resolves."""
+    old = set()
+    for path in paths if base else ():
+        if path.endswith(".asmdef.meta"):
+            before = re.search(r"guid: (\w+)", base_text(base, path))
+            now = re.search(r"guid: (\w+)", (read(path) or b"").decode(errors="ignore"))
+            if before and (not now or now.group(1) != before.group(1)):
+                old.add(f"GUID:{before.group(1)}")
+            continue
+        if not (path.endswith(".asmdef") and os.path.exists(path)):
+            continue
+        try:
+            before = json.loads(base_text(base, path).lstrip("\ufeff"))["name"]
+            now = json.load(open(path, encoding="utf-8-sig"))["name"]
+        except (OSError, ValueError, KeyError):  # new on the branch, or not JSON
+            continue
+        if before != now and before not in OURS:
+            old.add(before)
+    return old
+
+
+def deleted_assemblies(paths, base):
+    """{assembly name: guid} of the base's asmdefs that own these paths and are gone from the disk."""
+    if not base:
+        return {}
+    asmdefs = [path for path in git_paths("ls-tree", "-r", "--name-only", base, "--", "Assets", "Packages") if path.endswith(".asmdef")]
+    gone = {}
+    for owner in {owner_dir(path, [os.path.dirname(asmdef) for asmdef in asmdefs]) for path in paths} - {None}:
+        asmdef = next(path for path in asmdefs if os.path.dirname(path) == owner)
+        if os.path.exists(asmdef):
+            continue
+        try:
+            name = json.loads(base_text(base, asmdef).lstrip("\ufeff"))["name"]
+        except (ValueError, KeyError):
+            continue
+        match = re.search(r"guid: (\w+)", base_text(base, asmdef + ".meta"))
+        gone[name] = match.group(1) if match else None
+    return gone
+
+
+LAST_BASE = None  # the merge-base branch_changes picked: touched looks up deleted assemblies there
+
+
+BASES = ("origin/HEAD", "origin/main", "origin/master")  # remote default first, then conventional branches
+
+
+def pick_base(found):
+    """The (ref, own commits, merge-base) with the fewest commits of the branch's own; a tie keeps the first."""
+    return min(found, key=lambda item: item[1])
+
+
+def branch_changes(base=None):
+    """(the files under Assets/ and Packages/ the branch changed, from its base to the disk — deleted ones and
+    both sides of a rename included; the base, for the header)."""
+    found, base = [], base or os.environ.get("KIT_BASE")
+    candidates = [base] if base else [*BASES, "main", "master"]
+    for ref in candidates:
+        if found and ref in ("main", "master") and not base:
+            break  # local branches are fallback only: current main would hide committed changes against origin/main
+        run = subprocess.run(["git", "merge-base", "HEAD", ref], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if run.returncode == 0:
+            commit = run.stdout.strip()
+            found.append((ref, int(git("rev-list", "--count", f"{commit}..HEAD")[0]), commit))
+    if not found:
+        die(f"no merge-base with {base or ', '.join(BASES)} — git fetch origin, or name the base with --base REF")
+    global LAST_BASE
+    ref, ahead, commit = pick_base(found)
+    LAST_BASE = commit
+    # deleted files too, and a rename as its old and its new path: a branch that only removes a test or
+    # moves a file to another assembly still touches the assemblies those paths belong to (by folder;
+    # nothing deleted is read)
+    changed = set(git_paths("diff", "--name-only", "--no-renames", commit, "--", "Assets", "Packages"))
+    changed |= set(git_paths("ls-files", "-o", "--exclude-standard", "Assets", "Packages"))
+    return sorted(changed), f"base {ref} ({ahead} commit{'' if ahead == 1 else 's'})"
+
+
+def rewrite_references(text, references):
+    """Replace only reference string tokens, preserving all other bytes after UTF-8 decoding."""
+    decoder = json.JSONDecoder()
+    at = text.index("{") + 1
+    while True:
+        at += len(text[at:]) - len(text[at:].lstrip())
+        if text[at] == "}":
+            return text
+        key, end = decoder.raw_decode(text, at)
+        at = text.index(":", end) + 1
+        at += len(text[at:]) - len(text[at:].lstrip())
+        _, end = decoder.raw_decode(text, at)
+        if key == "references":
+            values = iter(references)
+            def replace(match):
+                value = next(values)
+                return match[0] if json.loads(match[0]) == value else json.dumps(value, ensure_ascii=False)
+            array = re.sub(r'"(?:[^"\\]|\\.)*"', replace, text[at:end])
+            return text[:at] + array + text[end:]
+        at = end + len(text[end:]) - len(text[end:].lstrip())
+        if text[at] == "}":
+            return text
+        at += 1  # comma between top-level properties
+
+
+def normalization_inputs():
+    cache = glob.escape(template_root() or ".") + "/Library/PackageCache"
+    paths = on_disk("Assets/**/*.asm?ef*") + on_disk("Packages/**/*.asm?ef*")
+    paths += glob.glob(cache + "/**/*.asmdef*", recursive=True)
+    return {path: file_sha(path) for path in paths + ["Packages/manifest.json", "Packages/packages-lock.json"]}
+
+
+def normalize_refs(form, apply, base=None, as_json=False, interactive=False):
+    """Normalize outgoing references of branch-touched assemblies without changing their targets."""
+    changed, base_note = branch_changes(base)
+    before = normalization_inputs() if interactive and not apply else None
+    checked_base = LAST_BASE
+    info, _ = load()
+    home = homes(info)
+    owners = {home.get(owner_dir(path, home)) for path in changed
+              if path.endswith((".cs", ".asmdef", ".asmdef.meta", ".asmref", ".asmref.meta"))}
+    targets = sorted(name for name, entry in info.items() if entry["dir"] in owners)
+    by_name, by_guid = collections.defaultdict(set), collections.defaultdict(set)
+    catalog = [(guid_of(entry), name, entry["dir"]) for name, entry in info.items()] + foreign_asmdefs()
+    for value, name, directory in catalog:
+        by_name[name].add((value, name, directory))
+        if value:
+            by_guid[value].add((value, name, directory))
+    edits, changes, count = {}, [], 0
+    for name in targets:
+        entry = info[name]
+        refs = entry["d"].get("references", [])
+        normalized = []
+        for ref in refs:
+            matches = by_guid[ref[5:]] if ref.startswith("GUID:") else by_name[ref]
+            if len(matches) != 1:
+                die(f"{entry['path']}: {'unresolved' if not matches else 'ambiguous'} reference {ref} · nothing edited")
+            value, target, _ = next(iter(matches))
+            if len(by_name[target]) != 1 or value and len(by_guid[value]) != 1:
+                die(f"{entry['path']}: ambiguous reference {ref} · nothing edited")
+            if form == "guid" and not value:
+                die(f"{entry['path']}: no .asmdef.meta GUID for {ref} · nothing edited")
+            normalized.append(f"GUID:{value}" if form == "guid" else target)
+        if normalized == refs:
+            continue
+        path = entry["path"]
+        raw = read(path)
+        text = rewrite_references(raw.decode("utf-8-sig"), normalized)
+        if json.loads(text) != entry["d"] | {"references": normalized}:
+            die(f"cannot safely rewrite references in {path} · nothing edited")
+        edits[path] = raw, text
+        changes.append({"path": path, "references": [{"old": old, "new": new} for old, new in zip(refs, normalized) if old != new]})
+        count += sum(old != new for old, new in zip(refs, normalized))
+    if not as_json:
+        say(f"kit-asm normalize-refs {form} · {base_note} · {assemblies(len(targets))}")
+        for path in edits:
+            say("    " + path)
+    summary = f"{plural(count, 'reference')} in {plural(len(edits), 'file')}"
+    if before is not None and edits:
+        say(f"Would normalize {summary}")
+        apply = confirm("Normalize these references?")
+        if not apply:
+            return
+        if branch_changes(base)[0] != changed or LAST_BASE != checked_base or normalization_inputs() != before:
+            die("branch scope or assembly definitions changed since preview · nothing edited, rerun")
+    if apply:
+        if any(read(path) != raw for path, (raw, _) in edits.items()):
+            die("an asmdef changed during the run · nothing edited, rerun")
+        for path, (raw, text) in edits.items():
+            write_edit(path, raw, text)
+        EDITED.clear()  # targets resolve uniquely and parsed output differs only in reference representation
+    if as_json:
+        JSON_RESULT.update(form=form, applied=apply, count=count, files=changes)
+    else:
+        say(f"✓ {'normalized' if apply else 'would normalize'} {summary}"
+            + (" · use --apply to write" if edits and not apply else ""))
+
+
+def report_check(apply, info, found, with_if, unused, missing, skipped, held, cached):
+    blocking = [item for item in found if tuple(item[:2]) not in with_if]
+    refs_count = sum(map(len, unused.values())) + sum(map(len, missing.values()))
+    say(f"{'·' if apply and (blocking or refs_count) else '✗' if blocking or refs_count else '!' if skipped or with_if or held else '✓'} "
+        f"{'Fix findings' if apply else 'Check result'} · {plural(len(blocking), 'unnecessary using')} · {plural(refs_count, 'unused or missing reference')}"
+        + (f" · {assemblies(len(skipped))} not checked" if skipped else "") + (" · cached" if cached else "") + f" · {fmt(time.time() - T0)}")
+    if blocking:
+        print(f"usings · {len(blocking)}")
+        for path, line, directive in sorted(blocking):
+            print(f"    {os.path.basename(path)}:{line}: {directive}")
+    for name in sorted(set(unused) | set(missing)):
+        print(f"{short(name)} · {os.path.basename(info[name]['path'])}")
+        for ref in sorted(map(short, unused.get(name, []))) + [f"{ref} (missing)" for ref in sorted(missing.get(name, []))]:
+            print("    " + ref)
+    if with_if:
+        print(f"imports held for conditional code · {len(with_if)}")
+        for path, line in sorted(with_if):
+            print(f"    {os.path.basename(path)}:{line}")
+    print_held(held)
+    if skipped:
+        print(f"not checked, does not block · {len(skipped)}")
+        for name, reason in sorted(skipped.items()):
+            print(f"    {short(name)} — {reason[:110]}")
+    JSON_RESULT.update(usings=[{"path": path, "line": line, "directive": directive, "held": (path, line) in with_if} for path, line, directive in found], unused=unused, missing=missing, held=held, skipped=skipped, cached=cached, applied=apply)
+    return bool(blocking or refs_count)
+
+
+def check(apply, base=None, interactive=False):
+    """The branch's leftovers: report them (check) or remove them and compile the result (fix)."""
+    setup()
+    info, guid = load()
+    changed, base_note = branch_changes(base)
+    targets, files = touched(changed, info)
+    if not targets:
+        JSON_RESULT.update(base=LAST_BASE, assemblies=[], files=[], usings=[], unused={}, missing={}, held={}, skipped={}, applied=apply, edited=[])
+        say(f"✓ {'fix' if apply else 'check'} · {base_note} · the branch touches no assembly with scripts · {fmt(time.time() - T0)}")
+        return
+    version, csc, analyzers = sdk_roslyn()
+    say(f"kit-asm {'fix' if apply else 'check'} · {base_note} · scope: {assemblies(len(targets))}, {plural(len(files), '.cs file')}"
+        f" · csc {unity_version()}, usings .NET SDK {version} · {JOBS} threads" + template_note())
+    # the base and the files it gives are part of the answer: the same assemblies against another base, or with
+    # other changed files, report other usings
+    scope_digest = hashlib.sha1(repr((LAST_BASE, sorted(files))).encode()).hexdigest()
+    start = fingerprint(targets, profiles=True)
+    key, slot = f"{start} {version} {scope_digest}", f"check {targets!r}"
+    cache = read_cache()
+    entry = cache.get(slot, {})
+    cached = (entry.get("key") == key
+              and all(path in files for path, _, _ in entry["found"])
+              and all(name in targets and all(path in files for path, _, _ in hits) for name, hits in entry["extra"].items())
+              and set(entry["unused"]) | set(entry["missing"]) <= set(targets))
+    if not cached:
+        rebuild(targets)
+        diagnostics, using_skips = scan_usings(targets, csc, analyzers, files)
+        found = [(path, line, split_lines(read(path).decode("utf-8-sig", "ignore"))[line - 1][0].strip())
+                 for _, path, line in diagnostics if path in files]
+        with_if = sorted(held_using_lines(diagnostics, info))
+    else:
+        found, with_if, using_skips = entry["found"], entry["with_if"], entry["using_skips"]
+    conditional_lines = {tuple(item) for item in with_if}
+    editable = collections.defaultdict(list)
+    for path, line, _ in found:
+        if (path, line) not in conditional_lines:
+            editable[path].append(line)
+    extra = entry["extra"] if cached else plan_remaining_usings(info, targets, files, using_skips, editable)
+    confirmed = [(p, original_line(p, n, editable), directive) for hits in extra.values() for p, n, directive in hits]
+    confirmed_lines = {(p, n) for p, n, _ in confirmed}
+    held_usings = conditional_lines - confirmed_lines
+    findings = [item for item in found if tuple(item[:2]) not in confirmed_lines] + confirmed
+    compiled = [name for name in targets if name not in using_skips]
+    JSON_RESULT.update(base=LAST_BASE, assemblies=targets, files=sorted(files))
+    refs_ready = cached or not apply
+    if cached:
+        unused, ref_skips, held, missing = (entry[k] for k in ("unused", "ref_skips", "held", "missing"))
+    elif not apply:
+        unused, ref_skips, held = scan(info, guid, compiled, True) if compiled else ({}, {}, {})
+        missing = checked_missing_refs(info, guid, targets, held)
+        cache_result(cache, slot, dict(key=key, found=found, with_if=with_if, extra=extra, using_skips=using_skips,
+                                       unused=unused, ref_skips=ref_skips, held=held, missing=missing),
+                     key, f"{fingerprint(targets, profiles=True)} {version} {scope_digest}")
+    if not apply:
+        issues = report_check(False, info, findings, held_usings, unused, missing, using_skips | ref_skips, held, cached)
+        if not issues:
+            sys.exit(0)
+        if findings and interactive:
+            print("Removing imports may free additional assembly references.")
+        if not interactive or not confirm("Apply fixes?"):
+            print("fix: kit-asm fix")
+            sys.exit(1)
+        checked_base = LAST_BASE
+        if branch_changes(base)[0] != changed or LAST_BASE != checked_base:
+            die("branch scope changed since check · nothing edited, rerun")
+    if cached and (editable or extra or unused or missing):
+        say("reusing check results")
+        rebuild(targets)  # resolve the current ref-only DLL paths for final verification
+    if fingerprint(targets, profiles=True) != start:
+        die(f"{CHANGED} · nothing edited, rerun")
+    not_edited = apply_usings(editable, hint=False) if editable else []
+    apply_remaining_usings(extra)
+    edited = sorted((set(editable) - set(not_edited)) | {p for hits in extra.values() for p, _, _ in hits})
+    mark = fingerprint(targets, profiles=True) if edited else start
+    if not refs_ready:
+        unused, ref_skips, held = scan(info, guid, compiled, True) if compiled else ({}, {}, {})
+        missing = checked_missing_refs(info, guid, targets, held)
+    elif edited:
+        home = homes(info)
+        dirs = {home.get(owner_dir(path, home)) for path in edited}
+        affected = [name for name in compiled if info[name]["dir"] in dirs]
+        if affected:
+            fresh = scan(info, guid, affected, True)
+            unused, ref_skips, held = ({k: v for k, v in previous.items() if k not in affected} | current
+                                       for previous, current in zip((unused, ref_skips, held), fresh))
+            missing = checked_missing_refs(info, guid, targets, held)
+    report_check(True, info, findings, held_usings, unused, missing, using_skips | ref_skips, held, cached)
+    removals = {name: unused.get(name, []) + missing.get(name, []) for name in set(unused) | set(missing)}
+    if removals and fingerprint(targets, profiles=True) != mark:
+        die(f"{CHANGED} · no reference removed, {plural(restore_edits(), 'file')} put back, rerun")
+    not_edited += apply_removals(info, guid, removals) if removals else []
+    edited += [info[name]["path"] for name in removals if info[name]["path"] not in not_edited]
+    unverified = bool(edited) and not verify_edits(edited)  # before not_edited: an or would skip it, edits unchecked
+    JSON_RESULT.update(edited=[] if unverified else edited, not_edited=not_edited, verified=(not unverified) if edited else None)
+    if not unverified:
+        say(f"Fix result · {plural(len(edited), 'file')} changed and verified" if edited else "Fix result · no files changed")
+    sys.exit(1 if not_edited or unverified else 0)
+
+
+def dependents(names):
+    """names and every assembly of ours that references one of them, directly or through others."""
+    users = set(names)
+    while more := {name for name in OURS if DEPS[name] & users} - users:
+        users |= more
+    return sorted(users)
+
+
+def compile_branch(base=None):
+    """Compile in full what the branch could break: its assemblies and everything of ours above them."""
+    setup()
+    info, _ = load()
+    changed, base_note = branch_changes(base)
+    targets, _ = touched(changed, info)
+    users = [name for name in dependents(targets) if scripts(info[name]["dir"])]
+    if not users:
+        JSON_RESULT.update(base=LAST_BASE, status="empty", assemblies=[], compiled=[], failed=[], no_response=[], errors=[])
+        say(f"✓ compile · {base_note} · the branch touches no assembly with scripts · {fmt(time.time() - T0)}")
+        return
+    say(f"kit-asm compile · {base_note} · {assemblies(len(targets))}, {len(users)} with what references them"
+        f" · csc {unity_version()} · {JOBS} threads" + template_note())
+    rebuild(users)
+    with cf.ThreadPoolExecutor(JOBS) as pool:
+        results = run_all(pool, compile_run, users, "compile", lambda result: result[0] is False, "failed")
+    failed = [name for name, (ok, _) in zip(users, results) if ok is False]
+    new = [name for name, (ok, _) in zip(users, results) if ok is None]
+    errors = located_errors(stdout for _, stdout in results)
+    say(f"{'✗' if failed else '!' if new else '✓'} compile · {len(users) - len(failed) - len(new)} of {len(users)} compile"
+        + (f" · {len(failed)} do not: {', '.join(map(short, failed))}" if failed else "")
+        + (f" · {len(new)} new, no rsp, left to Unity: {', '.join(map(short, new))}" if new else "") + f" · {fmt(time.time() - T0)}")
+    for error in errors[:40]:
+        print(error)
+    if len(errors) > 40:
+        print(f"· {len(errors) - 40} more errors")
+    JSON_RESULT.update(base=LAST_BASE, status="failed" if failed else "incomplete" if new else "passed", assemblies=users, compiled=[name for name, (ok, _) in zip(users, results) if ok is True], failed=failed, no_response=new, errors=errors)
+    sys.exit(2 if failed else 1 if new else 0)
+
+
+def help_text(color):
+    """Grouped root help; explicit color supports non-TTY callers and self-checks."""
+    return kit_help.render("kit-asm", details=__doc__, color=color)
+
+
+def main(argv):
+    allowed = {"refs": {"--apply"}, "usings": {"--apply", "--list"}, "engine": set(), "core": set(), "reset": set(),
+               "check": set(), "fix": set(), "compile": set(), "normalize-refs": {"--apply", "--json"}}
+    for flags in allowed.values():
+        flags.add("--json")
+    command, rest = (argv[0] if argv else ""), argv[1:]
+    if kit_help.show("kit-asm", argv, __doc__):
+        sys.exit(0)
+    if not argv or command not in allowed:
+        print(kit_help.render("kit-asm", details=__doc__))
+        sys.exit(0 if not argv else 1)
+    only = []
+    while "--only" in rest:  # flags with a value: --only NS[,NS] or --only=NS[,NS], --base REF or --base=REF
+        at = rest.index("--only")
+        if at + 1 >= len(rest) or not rest[at + 1] or rest[at + 1].startswith("-"):
+            die("--only needs a value, e.g. --only R3")
+        only += rest[at + 1].split(",")
+        rest = rest[:at] + rest[at + 2:]
+    for arg in [arg for arg in rest if arg.startswith("--only=")]:
+        if not arg[len("--only="):] or arg[len("--only="):].startswith("-"):
+            die("--only needs a value, e.g. --only R3")
+        only += arg[len("--only="):].split(",")
+        rest.remove(arg)
+    if only and any(not value for value in only):
+        die("--only needs nonempty comma-separated values")
+    if only and command in ("reset", "check", "fix", "compile", "normalize-refs"):
+        die(f"{command} takes no --only")
+    bases = []
+    while "--base" in rest:
+        at = rest.index("--base")
+        if at + 1 >= len(rest) or not rest[at + 1] or rest[at + 1].startswith("-"):
+            die("--base needs a ref, e.g. --base origin/main")
+        bases.append(rest[at + 1])
+        rest = rest[:at] + rest[at + 2:]
+    for arg in [arg for arg in rest if arg.startswith("--base=")]:
+        if not arg[len("--base="):] or arg[len("--base="):].startswith("-"):
+            die("--base needs a ref, e.g. --base origin/main")
+        bases.append(arg[len("--base="):])
+        rest.remove(arg)
+    if bases and command not in ("check", "fix", "compile", "normalize-refs"):
+        die(f"{command} takes no --base")
+    base = bases[-1] if bases else None
+    flags = {arg for arg in rest if arg.startswith("-")}
+    names = [arg for arg in rest if not arg.startswith("-")]
+    if flags - allowed[command]:
+        die(f"unknown flag for {command}: {' '.join(sorted(flags - allowed[command]))}")
+    if names and command in ("reset", "check", "fix", "compile"):
+        die(f"{command} takes no names")
+    if command == "normalize-refs" and (len(names) != 1 or names[0] not in ("string", "guid")):
+        die("normalize-refs needs string or guid, e.g. kit-asm normalize-refs guid --apply")
+    try:
+        run(command, flags, names, only, base)
+    except BaseException:  # Ctrl-C, a crash, or a stop before the edits were verified
+        if EDITED:
+            say(f"! stopped before the edits were verified · {plural(restore_edits(), 'file')} put back")
+        raise
+
+
+def run(command, flags, names, only, base):
+    interactive = not ({"--json", "--list", "--apply"} & flags) and sys.stdin.isatty() and sys.stdout.isatty() and not os.getenv("CI")
+    if command == "refs":
+        refs("--apply" in flags, names, sorted(set(filter(None, only))), interactive)
+    elif command == "usings":
+        usings("--apply" in flags, names, "--list" in flags, sorted(set(filter(None, only))), interactive)
+    elif command == "core":
+        core(names, sorted(set(filter(None, only))))
+    elif command == "engine":
+        engine(names, sorted(set(filter(None, only))))
+    elif command in ("check", "fix"):
+        check(command == "fix", base, interactive)
+    elif command == "compile":
+        compile_branch(base)
+    elif command == "normalize-refs":
+        try:
+            normalize_refs(names[0], "--apply" in flags, base, "--json" in flags, interactive)
+        except (OSError, ValueError) as error:
+            die(str(error))
+    else:
+        existed = os.path.exists(CACHE)
+        if existed:
+            os.remove(CACHE)
+        JSON_RESULT.update(path=CACHE, removed=existed)
+
+
+if __name__ == "__main__":
+    argv = sys.argv[1:]
+    if "--json" in argv:
+        JSON_RESULT.clear()
+        code, error = 0, None
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                main(argv)
+        except SystemExit as stop:
+            if isinstance(stop.code, int):
+                code = stop.code
+            elif stop.code is not None:
+                code, error = 1, str(stop.code)
+        except Exception as exc:
+            code, error = 1, str(exc)
+        result = {"schema_version": 1, "tool": "kit-asm", "action": argv[0] if argv else "", "exit_code": code, **JSON_RESULT}
+        if error:
+            result["error"] = error
+        print(json.dumps(result, ensure_ascii=True))
+        sys.exit(code)
+    main(argv)

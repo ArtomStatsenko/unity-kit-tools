@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Wait for the open Unity editor's next compile (native Windows, Linux, macOS).
+
+kit-wait mark                       remember Editor.log offset before editing
+kit-wait [--focus] [--timeout SEC] [--from BYTE]
+Env: UT_EDITOR_LOG overrides the OS-specific Editor.log path.
+Exit: 0 clean, 1 failed/usage, 5 no completed compile within timeout.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import kit_platform as platform
+import kit_help
+
+
+class CompileLog:
+    def __init__(self, offset, identity, marked, tail=b''):
+        self.offset, self.identity, self.marked = offset, identity, marked
+        self.size, self.stamp, self.tail = offset, None, tail
+        self.started = self.done = self.saw_start = False
+        self.block, self.last = [], ''
+        self.verdict = ''
+
+    def line(self, line):
+        if 'bee_backend' in line and re.search(r'Starting: .*bee_backend', line):
+            if self.done:
+                self.last = '\n'.join(self.block)
+            self.block, self.done, self.started = [], False, True
+        if 'Tundra build failed' in line or ('error CS' in line and re.search(r'error CS\d+: ', line)):
+            self.block.append(line.rstrip('\r\n'))
+        if ('Tundra build success' in line or 'Tundra build failed' in line) and (self.started or not self.marked):
+            self.done = True
+            self.block.append('done')
+
+    def poll(self, log):
+        try:
+            stream = log.open('rb')
+        except FileNotFoundError:  # between removal and creation during rotation
+            return ''
+        with stream:
+            info = os.fstat(stream.fileno())
+            identity = file_identity(info)
+            previous_end = self.size if self.size is not None else self.offset
+            stamp = (info.st_mtime_ns, info.st_ctime_ns)
+            if identity == self.identity and info.st_size == self.size and stamp == self.stamp:
+                return self.verdict
+            if identity != self.identity or info.st_size < previous_end:
+                self.__init__(0, identity, self.marked)
+            elif self.tail:
+                # copytruncate can refill this inode past the old offset between polls.
+                stream.seek(self.size - len(self.tail))
+                if stream.read(len(self.tail)) != self.tail:
+                    self.__init__(0, identity, self.marked)
+            stream.seek(self.offset)
+            partial = None
+            for raw in stream:
+                if not raw.endswith(b'\n'):
+                    partial = raw
+                    break
+                self.line(raw.decode('utf-8', errors='replace'))
+                self.offset += len(raw)
+            self.size, self.stamp = stream.tell(), stamp
+            stream.seek(max(0, self.size - 64))
+            self.tail = stream.read(min(self.size, 64))
+            if partial is not None:
+                # Preview an unterminated line at EOF. Reparse it when more bytes arrive.
+                state = self.block, self.done, self.started, self.last
+                self.block = self.block.copy()
+                self.line(partial.decode('utf-8', errors='replace'))
+            self.verdict = '\n'.join(self.block) if self.done else self.last
+            self.saw_start = self.started
+            if partial is not None:
+                self.block, self.done, self.started, self.last = state
+            return self.verdict
+
+
+def mark_path(log, create=False):
+    token = hashlib.sha256(str(log).encode()).hexdigest()[:24]
+    return platform.private_runtime_dir(create=create) / f'kit-wait-{token}.mark'
+
+
+def file_identity(info):
+    return [info.st_dev, info.st_ino]
+
+
+def consume_mark(mark):
+    # Claim just this mark so a concurrent publisher's next mark survives.
+    with tempfile.TemporaryDirectory(dir=mark.parent) as folder:
+        claimed = Path(folder) / 'mark'
+        mark.replace(claimed)
+        return json.loads(claimed.read_text(encoding='utf-8'))
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if kit_help.show("kit-wait", argv, __doc__):
+        return 0
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('action', nargs='?', choices=['mark'])
+    parser.add_argument('--json', action='store_true')
+    parser.add_argument('--focus', action='store_true')
+    parser.add_argument('--timeout', type=int, default=180)
+    parser.add_argument('--from', dest='offset', type=int)
+    args = parser.parse_args(argv)
+    if args.timeout < 0 or (args.offset is not None and args.offset < 0):
+        parser.error('timeout and offset must be nonnegative')
+    log = Path(platform.editor_log()).expanduser().resolve()
+    mark = mark_path(log, create=args.action == 'mark')
+    if args.action == 'mark':
+        try:
+            with log.open('rb') as stream:
+                info = os.fstat(stream.fileno())
+                stream.seek(max(0, info.st_size - 64))
+                tail = stream.read(min(64, info.st_size))
+        except FileNotFoundError:
+            info = None
+            tail = b''
+        offset = info.st_size if info else 0
+        with tempfile.TemporaryDirectory(dir=mark.parent) as folder:
+            staged = Path(folder) / 'mark'
+            staged.write_text(json.dumps(dict(path=str(log), offset=offset,
+                                              identity=file_identity(info) if info else None, tail=tail.hex())), encoding='utf-8')
+            staged.replace(mark)
+        if args.json:
+            print(json.dumps({'schema_version': 1, 'tool': 'kit-wait', 'action': 'mark', 'exit_code': 0, 'outcome': 'marked', 'path': str(log), 'offset': offset}))
+        else:
+            print(f'✓ marked at byte {offset}')
+        return 0
+    if not log.is_file():
+        if args.json:
+            print(json.dumps({'schema_version': 1, 'tool': 'kit-wait', 'action': 'wait', 'exit_code': 1, 'outcome': 'missing_log', 'path': str(log)}))
+        else:
+            print(f'✗ no {log}')
+        return 1
+    offset, marked, tail = args.offset, True, b''
+    if offset is None:
+        try:
+            saved = consume_mark(mark)
+            offset = int(saved['offset'])
+            if saved['path'] != str(log) or offset < 0:
+                raise ValueError()
+            identity = saved['identity']
+            tail = bytes.fromhex(saved.get('tail', ''))
+            if len(tail) > min(offset, 64):
+                raise ValueError()
+        except (KeyError, OSError, TypeError, ValueError):
+            info = log.stat()
+            offset, marked, identity, tail = info.st_size, False, file_identity(info), b''
+    if args.offset is not None:
+        identity = file_identity(log.stat())
+    if args.focus and not platform.focus_editor():
+        print('⚠ could not focus Unity automatically; focus the editor manually', file=sys.stderr if args.json else sys.stdout)
+    started = time.monotonic()
+    reader = CompileLog(offset, identity, marked, tail)
+    last_phase, next_progress = None, 0
+    while True:
+        block = reader.poll(log)
+        if block:
+            time.sleep(0.2)  # output can land just after the Tundra verdict
+            block = reader.poll(log) or block
+            break
+        elapsed = time.monotonic() - started
+        if elapsed >= args.timeout:
+            message = 'a compile started but did not finish' if reader.saw_start else 'no compile started'
+            if args.json:
+                print(json.dumps({'schema_version': 1, 'tool': 'kit-wait', 'action': 'wait', 'exit_code': 5, 'outcome': 'timeout', 'path': str(log), 'compile_started': message.startswith('a compile'), 'timeout_seconds': args.timeout}))
+            else:
+                print(f'✗ {message} in {args.timeout}s — the editor may need focus (--focus)')
+            return 5
+        phase = 'compiling' if reader.saw_start else 'waiting for compile'
+        if phase != last_phase or elapsed >= next_progress:
+            print(f'kit-wait · {phase} · {int(elapsed)}s', file=sys.stderr, flush=True)
+            last_phase, next_progress = phase, elapsed + 60
+        time.sleep(min(0.2, args.timeout - elapsed))
+    errors = sorted(set(re.findall(r'(?:\S.*?\(\d+,\d+\): )?error CS\d+: .*', block)))
+    elapsed = round(time.monotonic() - started)
+    if args.json:
+        outcome = 'compile_errors' if errors else 'build_failed' if 'Tundra build failed' in block else 'success'
+        print(json.dumps({'schema_version': 1, 'tool': 'kit-wait', 'action': 'wait', 'exit_code': int(outcome != 'success'), 'outcome': outcome, 'path': str(log), 'elapsed_seconds': elapsed, 'error_count': len(errors), 'errors': [error[:1000] for error in errors[:20]]}, ensure_ascii=True))
+        return 1 if outcome != 'success' else 0
+    if errors:
+        for error in errors[:20]:
+            print('  ' + error)
+        print(f'✗ {len(errors)} error CS · {elapsed}s')
+        return 1
+    if 'Tundra build failed' in block:
+        print(f'  {log}\n✗ the build failed with no error CS line · {elapsed}s')
+        return 1
+    print(f'✓ compiled clean · {elapsed}s')
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        code = main()
+    except SystemExit as error:
+        code = 1 if error.code == 2 else error.code  # keep kit-wait's existing usage-error contract
+        if code and '--json' in sys.argv[1:]:
+            print(json.dumps(dict(schema_version=1, tool='kit-wait', action='mark' if 'mark' in sys.argv[1:] else 'wait',
+                                  exit_code=code, outcome='invalid_arguments')))
+    except OSError as error:
+        code = 1
+        if '--json' in sys.argv[1:]:
+            print(json.dumps(dict(schema_version=1, tool='kit-wait', action='mark' if 'mark' in sys.argv[1:] else 'wait',
+                                  exit_code=code, outcome='file_error', error=str(error))))
+        else:
+            print(f'✗ {error}', file=sys.stderr)
+    sys.exit(code)

@@ -1,0 +1,143 @@
+#compdef kit-asm kit-test kit-unity kit-csproj kit-sub kit-wait
+
+_kit_git_refs() {
+  local -a refs
+  local branches
+  branches=$(command git for-each-ref --format='%(refname:short)' refs/heads refs/remotes refs/tags 2>/dev/null) || return 1
+  refs=(HEAD "${(@f)branches}")
+  compadd -- "${(@)refs:#}"
+}
+
+_kit_assemblies() {
+  local root names
+  if [[ $tool == kit-unity && -n $UT_SRC ]]; then
+    root=$UT_SRC
+  else
+    root=$(command git rev-parse --show-toplevel 2>/dev/null) || root=$PWD
+  fi
+  [[ -d $root/Assets || -d $root/Packages ]] || return 1
+  names=$(command python3 -I - "$root" <<'PY'
+import json
+import os
+import sys
+
+for folder in ("Assets", "Packages"):
+    for path, dirs, files in os.walk(os.path.join(sys.argv[1], folder)):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and not d.endswith("~")]
+        for file in files:
+            if file.startswith(".") or not file.endswith(".asmdef"):
+                continue
+            candidate = os.path.join(path, file)
+            if not os.path.isfile(candidate):
+                continue
+            try:
+                with open(candidate, encoding="utf-8-sig") as stream:
+                    data = json.load(stream)
+                name = data.get("name") if isinstance(data, dict) else None
+                if isinstance(name, str) and name and name.isprintable():
+                    print(name)
+            except (OSError, ValueError):
+                pass
+PY
+  )
+  [[ -n $names ]] && compadd "$@" -- "${(@f)names}"
+}
+
+local tool=${words[1]:t} action=$words[2]
+# Some flags were added after grouped help. Only advertise them when installed.
+typeset -gA _kit_help_cache
+local exe=${commands[$tool]}
+if [[ -n $exe ]] && (( ! ${+_kit_help_cache[$exe]} )); then
+  _kit_help_cache[$exe]=$("$exe" --help 2>/dev/null)
+fi
+local usage=${_kit_help_cache[$exe]-}
+local -a options args help json
+help=('(-h --help)'{-h,--help}'[show help]' '--help-all[show the full reference]')
+[[ $CURRENT == 2 && $usage == *--capabilities* ]] && help+=('(- *)--capabilities[describe the command as JSON]')
+[[ $usage == *--json* ]] && json=('--json[output JSON]')
+local base='--base=[branch comparison base]:Git reference:_kit_git_refs'
+local timeout='--timeout=[stop after this many seconds]:seconds:'
+local asm='*:assembly:_kit_assemblies'
+local -a modes
+modes=(EditMode PlayMode)
+
+case $tool in
+  kit-asm)
+    if (( CURRENT == 2 )); then
+      args=('1:command:(check fix compile normalize-refs refs usings engine core reset)')
+    else
+      shift words; (( CURRENT-- ))
+      options=("${json[@]}")
+      case $action in
+        check|fix|compile) options+=("$base");;
+        normalize-refs) options+=("$base" '--apply[write changes]'); args=('1:reference format:(string guid)');;
+        refs|core) options+=('--only=[limit to assemblies]:assembly:_sequence _kit_assemblies'); args=("$asm")
+          [[ $action == refs ]] && options+=('--apply[apply verified changes]');;
+        usings) options+=('--only=[limit to namespaces]:namespace:' '--list[list source locations]' '--apply[apply verified changes]'); args=("$asm");;
+        engine) options+=('--only=[limit to engine types]:type:'); args=("$asm");;
+      esac
+    fi;;
+  kit-test)
+    if (( CURRENT > 2 )) && [[ $action == (ignore|status|kill|--report) ]]; then
+      shift words; (( CURRENT-- ))
+      options=("${json[@]}")
+      if [[ $action == ignore ]]; then
+        options+=('(-r --reason --remove --set-reason)'{-r,--reason}'[reason for ignoring]:reason:'
+                  '(-r --reason --remove --set-reason)--remove[remove exact names]'
+                  '(-r --reason --remove --set-reason)--set-reason[update the reason]:reason:')
+      fi
+    else
+      options=("$base" "$timeout" "${json[@]}" '--plan[preview routing]' '--all[all tests]'
+               '--no-cache[bypass cached results]' '(--net --failed -n --namespace)--unity[run only in Unity]'
+               '(--unity)--net[run only on .NET]' '(--unity)--failed[rerun recorded failures]'
+               '(--unity -n --namespace)'{-n,--namespace}'[select namespace]:namespace:')
+      (( CURRENT == 2 )) && options+=('--report[show recorded failures]')
+      (( CURRENT == 2 )) && args=('1:action or test:(ignore status kill)')
+    fi;;
+  kit-unity)
+    if (( CURRENT > 2 )) && [[ $action == (status|kill|report|log|pool) ]]; then
+      shift words; (( CURRENT-- ))
+      options=("${json[@]}")
+      case $action in
+        status) options+=('--wait[wait for this checkout]');;
+        kill) options+=('--all[stop runs throughout the pool]');;
+        log|report) args=('1:platform:(EditMode PlayMode)')
+          [[ $action == log ]] && options+=('--errors[show compiler errors]');;
+        pool) args=('1:mirror count:(2 3 4 5 6 7 8)')
+          local -a limits
+          [[ $words[2] == [2-8] ]] && limits=({1..$words[2]})
+          [[ $usage == *--max-editors* ]] && options+=('--max-editors=[limit simultaneous editors]:editor limit:($limits)');;
+      esac
+    else
+      options=("${json[@]}" "$timeout" '--no-wait[exit when all mirrors are busy]' '--dry-run[preview Unity arguments]'
+               '(--progress -q --quiet)--progress[show progress]' '(--progress -q --quiet)'{-q,--quiet}'[omit progress]'
+               '(--failed --exact)--all[all tests]' '(--all --exact --names -n --namespace -c --category -a --assembly 1)--failed[rerun failures]'
+               '(--exact --failed -n --namespace -a --assembly)--names=[read test names]:file:_files'
+               '(--exact --failed --names -a --assembly)*'{-n,--namespace}'=[select namespace]:namespace:'
+               '(--failed)*'{-c,--category}'=[select category]:category:'
+               '(--exact --failed --names -n --namespace)*'{-a,--assembly}'=[select assemblies]:assembly:_sequence _kit_assemblies')
+      [[ $usage == *--exact* ]] && options+=('(--all --failed --names -n --namespace -a --assembly)*--exact=[select one literal test case]:test name:')
+      if (( ${words[(I)--failed]} )); then
+        args=()
+      elif (( CURRENT == 2 )); then
+        args=('1:action or platform:(status kill report log pool EditMode PlayMode)')
+      else
+        args=('1:platform:($modes)')
+      fi
+    fi;;
+  kit-csproj|kit-sub)
+    [[ $usage == *--dry-run* ]] && options+=('--dry-run[preview without writing]')
+    (( ${words[(I)--dry-run]} )) && options+=("${json[@]}")
+    if [[ $tool == kit-sub ]]; then
+      options+=('--all[replace every match]')
+      args=('1:file:_files' '*:replacement text:{ compset -P @ && _files }')
+    else
+      args=("$asm")
+    fi
+    _arguments -A '-*' "$help[@]" "$options[@]" "$args[@]"
+    return;;
+  kit-wait)
+    options=("${json[@]}" '--focus[focus the editor]' '--timeout[maximum wait in seconds]:seconds:' '--from[start at byte offset]:byte offset:')
+    args=('1:action:(mark)');;
+esac
+_arguments "$help[@]" "$options[@]" "$args[@]"

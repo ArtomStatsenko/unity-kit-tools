@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unity-kit-tools"
+version = "0.1.0"
+description = "Native command-line helpers for Unity testing and assembly maintenance"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {file = "LICENSE"}
+dependencies = ["psutil>=5.9,<8"]
+
+[project.urls]
+Repository = "https://github.com/ArtomStatsenko/unity-kit-tools"
+
+[project.scripts]
+kit-test = "kit_tools.launcher:test"
+kit-unity = "kit_tools.launcher:unity"
+kit-asm = "kit_tools.launcher:assembly"
+kit-csproj = "kit_tools.launcher:csproj"
+kit-wait = "kit_tools.launcher:wait"
+kit-sub = "kit_tools.launcher:sub"
+
+[tool.setuptools]
+packages = ["kit_tools"]
+package-dir = {kit_tools = "bin"}
+
+[tool.setuptools.package-data]
+kit_tools = ["RequiredUsings.cs", "kit-test", "kit-unity", "kit-asm", "kit-csproj", "kit-wait", "kit-sub"]
+
+[tool.setuptools.data-files]
+"share/zsh/site-functions" = ["completions/_kit_tools"]

@@ -1,0 +1,81 @@
+# Limitations and operational notes
+
+Read this together with the [tool reference](tools.md). A green command means the selected checks completed under the documented execution mode; it is not a claim that every Unity configuration was tested.
+
+## Platform and editor support
+
+The runtime is native Python on Windows, Linux, and macOS. The Unity editor is still an external native program with its own licensing, graphics/headless requirements, package access, and supported operating systems. Install the exact editor version in `ProjectSettings/ProjectVersion.txt`, or set `UT_UNITY` to its executable.
+
+The tools consume Unity-generated `Library/Bee` response files and editor DLLs. An editor version with a different compiler or response-file format may require changes. Having the executable on disk is not enough: package resolution and an initial import/compile must succeed.
+
+Self-checks use temporary projects, fake editor processes, or the NUnit .NET host. These establish tool behavior; they do not establish rendering, audio, PlayMode behavior, target-platform builds, or production performance. Real Unity validation must name the operating system, Unity version, project revision, test scope, and exit code.
+
+## What `kit-test` covers
+
+`kit-test` runs EditMode tests. Use `kit-unity PlayMode ...` for PlayMode; neither command is a player-build test harness.
+
+The default branch scope follows changed files to affected project assemblies and their test dependants. It is narrower than the whole project. Confirm the chosen base with `--base REF` when automatic base selection does not match the intended comparison, and inspect `--plan` before relying on the scope.
+
+Assembly discovery covers `.asmdef` files in assets and embedded packages. Tests in generated default assemblies or external packages may only be known through the catalog from an earlier Unity run. `kit-unity EditMode --all` is the direct whole-platform route when complete Unity discovery is needed.
+
+Source inspection is an approximation of C# syntax. Conditional compilation, nested/generic fixtures, dynamically generated cases, and sources that need the editor can make static discovery incomplete. The runner uses Unity listing or a whole-assembly run where possible; a selected test that cannot be accounted for must not be treated as passed.
+
+`Integration` is excluded by default. Pass the relevant category to `kit-unity` when those tests are required. An ignored/skipped test is not a passed test, even when its containing run succeeds.
+
+## Persistent test exclusions
+
+`kit-test` reads `.kit-test-ignore` from the current Unity project root. A nonempty list reduces test coverage, including for `--all`: a successful excluded run does not validate the omitted tests. Filtered runs use Unity unless `--net` is explicit and bypass result-cache reuse and routing learning; they can take longer. Parameterized cases must use the runner's literal full name, whose formatting can differ between Unity and .NET; exclude the method to cover all cases in both engines. Direct `kit-unity` runs keep their own selection rules.
+
+The `kit-test ignore NAME … --reason TEXT` command appends literal entries and comments without discovering tests; a typo may match nothing. `--reason` keeps comments on duplicate entries; use `--set-reason` to change reasons and `--remove` to delete exact entries. Removing a method entry cannot override a remaining fixture/namespace rule. Updating any missing reason target fails without changes. Comment blocks immediately before names belong to that group and are removed if the entire group is deleted or moved; separate general notes with a blank line.
+
+See the [file format and selection rules](tools.md#persistent-test-exclusions). Remove ignored entries before using `--all` or `--unity` as full-suite evidence; omitted tests are not counted as executed or skipped.
+
+## .NET is a learned execution route
+
+The .NET host uses Unity's NUnit and assembly references, but it is not a Unity editor. Engine calls in rewritten Unity DLLs throw instead of providing engine behavior. A fixture becomes eligible for .NET only after compatible test listing and two clean .NET runs have established the route.
+
+A new method in an eligible fixture may receive a provisional .NET result before the next full/Unity validation. Run `kit-test --all` or `kit-test --unity` to confirm it. Use `kit-unity` when the required evidence is a current editor run of every selected test.
+
+Test-side initialization hooks can execute in the host; production/editor startup code is not reproduced in full. Static state, native plugins, environment variables, external processes, timing, and editor lifecycle can differ. A failure on .NET is retried in Unity in the normal route; `--net` intentionally does not perform that fallback.
+
+NUnit can report suite-level failures or an empty selection differently from individual test cases. Keep the command's exit code and accounting diagnostics. A list of passed leaves alone is insufficient evidence of a successful run.
+
+## Cached results and external inputs
+
+A cached verdict means that a test assembly previously passed with the same inputs represented by its key. It does not mean the tests ran now. The runner reruns a small sample of cache hits as a check, but sampling is not full revalidation.
+
+Keys include sources, assembly/response-file inputs, references, relevant settings and packages, and tool/runtime identity. Assemblies whose sources appear to read assets or files include a broader repository input set. Detection is based on source patterns: reflection, wrappers around file APIs, network services, files outside the checkout, system configuration, and other hidden inputs cannot all be inferred.
+
+Use `--no-cache` when external inputs may have changed or when collecting current execution evidence. This bypasses verdict reuse; it does not reset learned routing, remove the kept .NET build, clear Unity's import cache, or create a cold machine. See [benchmark state](metrics.md#benchmark-state) before making performance comparisons.
+
+## Mirrors and source mutations
+
+A mirror is a disposable Unity project copy with its own `Library`, logs, locks, and results. Synchronization deletes stale mirror content and refreshes changed project files. Generated/reserved directories such as `Library`, `Temp`, `Logs`, `obj`, builds, and user settings are kept local to the mirror; generated `.csproj` and `.sln` files are not copied as project inputs. A source checkout or an unrelated directory must never be adopted as a disposable target.
+
+Creating symlinks on Windows can require Developer Mode or suitable privileges. A mirror cannot reproduce a project link if the account cannot create it.
+
+Project symlinks need particular care: their targets can be outside the checkout or differ between machines. Do not assume that an external linked dependency is included, portable, or represented completely in a cache key. Review synchronization diagnostics for unsupported links rather than bypassing mirror safety checks.
+
+Mirroring requires disk space for project content and editor-generated data. A copy-on-write clone may be available on one filesystem and a full copy on another. Pool size multiplies the space and potential import work; six configured mirrors do not imply six simultaneous editors.
+
+Clean tracked source-file modification times may be normalized to their last commit so identical content does not trigger repeated imports across worktrees. Contents are unchanged; tools that use mtimes as workflow signals can still observe this mutation.
+
+`kit-asm fix`, reference/using operations with `--apply`, `kit-csproj`, and `kit-sub` edit project files. Review changes and retain version-control backups. For `kit-sub` and `kit-csproj`, ordinary single-link POSIX targets use a same-directory replacement after a version check. Windows files and hard links are updated in place to preserve their access rules or link identity. An interrupted in-place write can leave partial content. A concurrent external writer can still race the last version check.
+
+Assembly edits are compiled for verification and unverified edits are restored, but compilation cannot prove runtime correctness or project-specific conventions.
+
+`kit-asm normalize-refs string|guid --apply` changes reference representation after validating target identity, without compiling. It only edits outgoing references in branch-touched `.asmdef` files. Package references require the corresponding package cache to be available; ambiguous names/GUIDs or unresolved references fail before writing. Assemblies without a `.meta` GUID cannot be referenced in `guid` form. `.asmref` links and DLL references are not converted.
+
+## Resource limits and stopping
+
+`UT_MAX_EDITORS` is an editor budget, not an allocation of RAM or CPU. Other applications and editors still consume resources. Memory availability readings and swap counters differ by OS; unknown readings are not evidence that memory pressure is absent.
+
+A pinned `UT_MIRROR` trades parallelism for a predictable target. Runs of the same source checkout also serialize shared result/state access. A waiting run can be slow without having hung; use `status` before starting another.
+
+`kill` and timeouts should stop only the run's recorded process tree. If process ownership cannot be established, the safe response is to refuse destructive cleanup. Do not delete live lock directories to force another editor into an occupied mirror.
+
+## Publishing validation results
+
+Before sharing logs or journal data, remove credentials, proprietary source, personal paths, branch/project names, and private test identifiers as needed. Do not publish Unity binaries or project assets merely to make a benchmark reproducible.
+
+Report test results, fake-editor checks, .NET-host checks, and real Unity runs separately. A result from one operating system or editor version must not be presented as validation of all native targets.

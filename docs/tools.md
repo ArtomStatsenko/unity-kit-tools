@@ -1,0 +1,274 @@
+# Tool reference
+
+Run project commands from the Unity project's root. Use `-h` / `--help` for grouped help and `--help-all` for the complete reference. [Limitations](limitations.md) explains what each execution mode can prove; [metrics](metrics.md) explains timing and cached-result statistics.
+
+For JSON discovery, runs, status, failure reports and edit previews, see the [agent workflow](agents.md).
+
+## Help and colors
+
+All six commands accept `-h`, `--help`, and `--help-all`. Help is available without a Unity project or editor and exits 0 before command execution; it does not edit files, acquire mirrors, run tests, or change the run board.
+
+```text
+kit-asm compile -h
+kit-asm refs --help
+kit-unity pool -h
+kit-unity log --help
+kit-test --failed -h
+kit-test status --help
+kit-wait mark -h
+kit-csproj AssemblyName -h
+kit-sub --all -h
+```
+
+`kit-asm` has focused help for all nine subcommands; `kit-unity` for `report`, `log`, `status`, `kill`, `pool`, and `--failed`; `kit-test` for `ignore`, `status`, `kill`, `--report`, `--failed`, `--plan`, `--unity`, and `--net`; `kit-wait` for `mark`. Commands without a dedicated topic show the root help. `kit-asm help compile` is also supported. `--help-all` always prints the full tool reference, even after a subcommand.
+
+Cyan headings/commands and yellow caution lines are used only when stdout is a terminal. Set `NO_COLOR` (any value, including empty) or `TERM=dumb` to disable color. Redirected and piped help is plain text. Color never carries meaning on its own.
+
+For `kit-sub`, put help flags before `FILE`; after `FILE`, `-h` and `--help` can be literal OLD/NEW replacement text. Other commands accept help flags after selection or subcommand arguments. Existing command names and execution options are unchanged.
+
+## `kit-test`
+
+Runs EditMode tests with learned routing between the .NET host and Unity. The default scope is the test assemblies affected by the branch's changed code/assets; `--base REF` selects the comparison base explicitly.
+
+```text
+kit-test --plan
+kit-test
+kit-test --all
+kit-test ExampleTests
+kit-test -n Company.Product.Tests
+kit-test --failed
+kit-test --report
+kit-test --unity --all --no-cache
+```
+
+Names are regular expressions against full test names. Names and `-n` namespaces narrow the selection. Every supplied name must match something; one typo among valid names is not a successful selection.
+
+| Option or command | Behavior |
+| --- | --- |
+| `--plan` | Print routing, cached assemblies, and planned Unity runs; execute no tests. |
+| `--all` | Full known EditMode scope rather than the branch scope. |
+| `--failed` | Rerun outstanding failures from the last run, using normal routing. |
+| `--report [name …]` | Show recorded failures, stacks, and compile errors without running. |
+| `--unity` | Run uncached selected assemblies whole in Unity; no .NET route. Does not combine with names, `--failed`, or `--net`. |
+| `--net` | .NET only, without verdict-cache reuse or Unity fallback. |
+| `--no-cache` | Execute every selected test assembly rather than reuse verdicts. Keeps learned routing and build/import caches. |
+| `--timeout SEC` | Stop the run and its owned processes after the deadline. |
+| `status` / `kill` | Inspect or stop this checkout's run. |
+
+A fixture goes to .NET after compatible Unity/.NET listing and two clean .NET runs have established it. A new passing method in such a fixture can be provisional until the next `--all` or `--unity` confirmation. Failures or fixtures without the qualifying streak go to Unity in a normal run.
+
+### Persistent test exclusions
+
+From the Unity project root, add exclusions from the terminal:
+
+```text
+kit-test ignore Company.Tests.InventoryTests.KnownFailure --reason "issue #123: flaky on CI"
+kit-test ignore Company.Tests.A.Fails Company.Tests.B.Fails -r "blocked by issue #456"
+kit-test ignore Company.Tests.LegacyTests -r "legacy fixture under migration"
+kit-test ignore --remove Company.Tests.A.Fails Company.Tests.B.Fails
+kit-test ignore Company.Tests.LegacyTests --set-reason "tracked in issue #789"
+kit-test ignore
+kit-test ignore -h
+```
+
+`ignore NAME …` appends one or more literal full names to `.kit-test-ignore`, creating it when needed. `-r` / `--reason` is optional and writes a whole-line comment immediately above the new entries; one call gives that group a common reason. Make separate calls to give individual tests different reasons. Names already present are not duplicated or moved, and their existing comments are kept; a new reason does not replace an existing reason. `kit-test ignore` with no names prints the file and comments without creating it. These commands require the Unity project root, but no compiler template or running editor, and do not start tests or change the run board.
+
+`ignore --remove NAME …` deletes exact entries (all duplicate lines for those names), leaving the file in place. Missing removal targets are harmless; existing targets in the same call are removed. It does not carve exceptions out of a remaining fixture or namespace rule: remove that broader entry if it still covers the test.
+
+`ignore NAME … --set-reason TEXT` changes the reason for the selected existing entries and groups them under the new comment at the end of the file. If any target is absent, the entire command fails without changing the file. Updating part of a group leaves its other names under their old reason; no new ignore entries are added. `--reason`, `--set-reason`, and `--remove` are mutually exclusive; the latter two require at least one name.
+
+A group is a run of names with the comment block immediately before it. Blank lines and a comment after a name start a new group. Removing/moving all names from a group removes its attached comments; standalone notes separated from names by a blank line stay. Keep general file notes separated this way. Untouched text, BOM, line endings, symlinks and existing file permissions are preserved. CLI edits share a stable lock and atomically replace the file only after writing the complete result; avoid manual edits during a CLI change. Reasons must be nonempty single-line text; names reject whitespace around them, leading `#`, semicolons and control characters. Quote parameterized names so the shell preserves their parentheses, spaces and commas. Names are stored literally and are not checked against current test discovery.
+
+You can also edit the file directly. A group with a shared reason looks like this:
+
+```text
+# blocked by issue #456
+Company.Tests.A.Fails
+Company.Tests.B.Fails
+```
+
+For example:
+
+```text
+# Full names; each line excludes that test, fixture or namespace and its children.
+Company.Tests.InventoryTests.KnownFailure
+Company.Tests.ParameterTests.Case(1,2)
+Company.Tests.LegacyTests
+```
+
+Commit the file to share the exclusions with the team. Names are literal and case-sensitive (regex and glob patterns are not supported), with a `.` or `(` boundary: `LegacyTests` does not match `LegacyTestsOther`. Use the exact full name printed by the runner for a parameterized case. Blank lines and whole-line `#` comments are ignored; UTF-8 with or without a BOM is accepted. Semicolons and control characters are rejected. Remove an exact entry with `kit-test ignore --remove FULL_NAME` or edit its line directly to restore those tests, provided no other ignore entry still covers them. A missing or comment-only file keeps the usual behavior.
+
+An active list applies after scope selection, including `--failed`, `--unity`, and `--net`; it never expands the requested scope. The run/plan labels show that ignores are active. To keep partial results out of whole-suite learning and verdicts, these runs use Unity for selected assemblies, or .NET when `--net` is explicit, and neither reuse nor update result verdicts; routing learning is disabled. Compilation and Unity import caches remain available. `--plan` runs nothing; if exclusions leave no matching tests, an actual run exits 4. A direct `kit-unity` invocation does not read this file. `--report` reads the recorded results without applying a newly edited ignore list. The existing restriction on combining explicit `--unity` with names, `--failed`, or `--net` still applies.
+
+For one parameterized case, copy the full name from the engine that will execute it; Unity and .NET can format arguments differently. Use the method name without arguments to exclude every case in both engines. Excluded tests do not appear in executed/skipped counts and are not validated by a successful run.
+
+### Routing and result caches
+
+With no active ignore entries, the normal routing and verdict reuse described below apply.
+
+The .NET graph builds assemblies in dependency order and retains builds in `Library/kit-test/`. Compiler inputs are content-keyed; an unrecognized input disables reuse for that compile. Engine DLL stubs let the host load assemblies, but engine-dependent behavior still needs Unity.
+
+Whole-assembly verdicts include the contents of compiler inputs and local file packages. An unresolved compiler input disables verdict reuse for the assembly and its dependents. A case name shared by two assemblies stops the run with exit code 2 and both assembly names. A small sample of cached assemblies is rerun to check the cache. A failure observed only in Unity is retried once and reported as flaky if it passes; a failure reproduced on .NET is not run a third time just to obtain a pass.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Selected results succeeded or were explicitly skipped/cached. Inspect the summary for their counts. |
+| 1 | Invalid usage or setup failure. |
+| 2 | Test/compile failure, lost test, or incomplete accounting. |
+| 4 | No test matched, or a supplied name matched nothing. |
+| 5 | Run timeout. |
+| 143 | Run stopped by `kit-test kill`. |
+
+For `status`, 1 means a run is active and 0 means no active run.
+
+## `kit-unity`
+
+Runs Unity itself in a disposable project mirror. The working editor can remain open on the source project.
+
+```text
+kit-unity EditMode --all
+kit-unity PlayMode ExampleTests
+kit-unity -n Company.Product.Tests
+kit-unity -c Integration
+kit-unity -a Company.Product.Tests
+kit-unity --names names.txt
+kit-unity --failed
+kit-unity --dry-run EditMode ExampleTests
+```
+
+Names and namespaces are ORed; categories are ANDed with them. `Integration` is excluded unless explicitly selected. Whole-assembly selection (`-a`) cannot be combined with names, namespaces, or exact-name files. `--names FILE` reads full test names, one per line, without constructing a large regex. A whole-platform run needs `--all`. Direct `kit-unity` runs do not read `.kit-test-ignore`; use [`kit-test` exclusions](#persistent-test-exclusions) when that project-level list should apply.
+
+The pool is shared by a main checkout and its worktrees. A run chooses an available mirror nearest its source tree, subject to the editor cap. Initialize a mirror with a test run, then use `kit-unity pool K` while it is idle to create mirrors (2–8). To save a separate concurrency limit for this pool, use `kit-unity pool K --max-editors N` with N between 1 and K. For example, `kit-unity pool 3 --max-editors 3` allows three editors and `kit-unity pool 3 --max-editors 2` keeps the same mirrors with a limit of two. First imports and copies may be expensive.
+
+For large full EditMode runs, create a second mirror once with `kit-unity pool 2`, then run `kit-test --all --plan --json` to see how many editors will start. When the whole run uses Unity without cached results, the runner assigns expensive assemblies to individual workers and sends all remaining assemblies to the last worker. This includes newly discovered package tests. Measured assembly times guide later splits even with a project ignore file. In a plan group with `mode: "complement"`, the listed assemblies run on other workers. Each worker keeps its NUnit XML and any Performance Testing JSON in its own run directory. On macOS, pool creation uses independent copy-on-write files when the filesystem supports them.
+
+`UT_MIRROR` selects one exact mirror. If it is busy, the run waits for it rather than taking a free sibling. `--no-wait` returns an error instead of waiting. Result files are separated by source checkout; this does not make a pinned mirror concurrent.
+
+### Read previous results
+
+```text
+kit-unity report
+kit-unity log --errors
+kit-unity status
+kit-unity status --wait
+kit-unity kill
+```
+
+`--failed` reruns recorded individual test cases. If the previous run ended before producing a reliable list, or only the fixture failed after its cases passed, repeat the original selection.
+
+`report [platform] [name …]` shows the recorded failures with messages and stacks. `log [platform]` prints the log path; `log --errors` prints compile errors. `status --wait` waits for this checkout's run and returns its summary and exit code. `kill --all` targets recorded runs across the project's pool, rather than just this checkout.
+
+Progress comes from ordinary Unity log lines and previous scope timings. It is an estimate of phase/time, not a live per-test completion count. Progress lines appear on phase changes and once a minute in terminals and redirected logs. Use `-q` to suppress them.
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Successful selected run. |
+| 1 | Usage/setup error, busy mirror under `--no-wait`, or unsafe/stuck lock. |
+| 2 | Test/Unity failure; for report/error inspection, matching failures were found. |
+| 3 | Run never produced a usable result. |
+| 4 | Selection matched no tests, or a supplied name matched nothing. |
+| 5 | Timeout. |
+
+Keep exit codes even when XML lists passed leaves: suite failures and editor failures require the overall verdict too.
+
+## `kit-asm`
+
+Inspects project assembly definitions, references, and using directives without requiring a second editor for ordinary checks. Assemblies are discovered in `Assets/` and embedded packages; external package-cache assemblies are references, not project-owned edit targets.
+
+```text
+kit-asm check
+kit-asm check --base origin/main
+kit-asm fix
+kit-asm compile
+kit-asm normalize-refs guid
+kit-asm normalize-refs string --base origin/main --apply
+kit-asm refs
+kit-asm usings
+kit-asm engine
+kit-asm core
+```
+
+`check` and `fix` target the branch's affected code. `compile` also checks assemblies that depend on the changed ones. `refs`, `usings`, `engine`, and `core` inspect the full project unless narrowed by names/options. An interactive `check` with findings asks `Apply fixes? [y/N]`. Press `y` to apply immediately, or `n` or Enter to keep the preview. JSON, redirected input/output and CI runs only report findings. A later `fix` reuses a matching check result, rechecks references in assemblies whose imports it edits, and compiles the changes. For conditional imports, `check` and `fix` compare the syntax of each import’s scope across symbol combinations. They keep the import if its scope changes while it is active or the file tests more than five distinct symbols. For assemblies that can run in a Player, conditional declarations in another source file require a Player profile to verify an import removal. Each available Player profile must preserve the compiled DLL, documentation and diagnostics. Rollback preserves files changed by another writer and reports their paths. All nine assembly commands accept `--json`. A partial `compile` with missing compiler response files returns code 1. Use exact assembly names, or an unambiguous dotted suffix; an ambiguous short name must be expanded.
+
+`normalize-refs string|guid` normalizes outgoing `references` in branch-touched `.asmdef` files. It uses the same base selection as `check` (`--base REF` or `KIT_BASE`) and includes committed, uncommitted, and untracked changes. Owners of changed `.cs`, `.asmdef`/`.meta`, and `.asmref`/`.meta` files are selected, including assemblies without scripts. Unrelated assemblies and inbound references are outside this scope.
+
+The preview offers confirmation in a terminal; `--apply` writes immediately. `string` uses assembly names, while `guid` uses `GUID:<value>` from each target's `.asmdef.meta`. Targets resolve from assets, embedded packages, and the available package cache. Every reference must resolve uniquely; unresolved/ambiguous targets or a missing GUID stop the operation before any files are written. Reference order, duplicates, BOM, line endings, and unrelated JSON formatting are preserved. Only `.asmdef` `references` arrays change; `.asmref` files and `precompiledReferences` stay as they are. This operation needs no Unity/compiler and validates target identity rather than compiling.
+
+For `refs`, `usings` and `normalize-refs`, answering `y` applies the displayed plan in the same process. Enter, `n` or EOF keeps the preview. JSON, redirected I/O, CI and `usings --list` skip the prompt. For `refs` and `usings`, confirmation or `--apply` enables edits followed by compilation; unverified edits are restored. Code under conditional compilation is conservatively retained rather than silently rewritten. Compiler flags/references come from the matching `Library/Bee` template in this checkout, another worktree, or a project mirror.
+
+For an assembly containing `#if`, `check` and `fix` compare its compiled DLL before and after removing references, using every available response file for that assembly under this checkout's `Library/Bee/artifacts/*.dag`. Unity must have generated both an Editor profile and at least one Player profile. Each configuration must compile and produce a byte-identical DLL with the proposed removals together. Missing inputs or an inconsistent profile keep the references. Coverage is limited to the Player targets built locally.
+
+Reference assemblies with unchanged understood inputs are reused from `~/.cache/kit-asm/ref`; unused entries are pruned after two weeks. `reset` forgets the tool's recorded analysis results. It does not replace an editor reimport.
+
+Exit 0 means completion; 1 means findings, skipped/unperformed edits, or usage failure; 2 means compilation failed. Consult the operation's summary rather than treating every nonzero code as the same category.
+
+## `kit-wait`
+
+Waits for the open editor to compile, then reports C# errors from `Editor.log`.
+
+```text
+kit-wait mark
+kit-wait --timeout 180
+kit-wait --from 12345
+```
+
+Call `mark` before changing code; `--from BYTE` uses an explicit log offset when several sessions share the machine. Without a saved mark, the command starts at the current log end. `UT_EDITOR_LOG` selects a different log; marks live in per-user state and record the log path and file identity. The waiter reads appended bytes and retains split lines across polls.
+
+Default editor logs:
+
+| OS | Path |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%/Unity/Editor/Editor.log` |
+| Linux | `~/.config/unity3d/Editor.log` |
+| macOS | `~/Library/Logs/Unity/Editor.log` |
+
+`--focus` attempts to activate the editor where a native activation method is available. This is a convenience, not proof that a compile was triggered; focus the editor manually if required. Exit 0 means a clean compile, 1 means failure/usage error, and 5 means no completed compile within the timeout.
+
+## `kit-csproj`
+
+Updates `<Compile>` entries in existing project-root `.csproj` files to match `.cs` files on disk, including additions, deletions, and moves. It uses assembly ownership from `.asmdef` files, not a namespace prefix.
+
+```text
+kit-csproj
+kit-csproj Company.Product.Tests
+```
+
+References, new assemblies without a `.csproj`, and the solution still need Unity generation. Files outside an assembly definition are not a substitute for Unity's default-assembly project generation. Review the generated project-file diff.
+
+## `kit-sub`
+
+Performs exact replacement, requiring one match by default. Several OLD/NEW pairs are validated before any are written.
+
+```text
+kit-sub path/to/File.cs old_text new_text
+kit-sub --all path/to/File.cs old_text new_text
+```
+
+Use `--all` for all occurrences and `@path` to read replacement text from a file. A missing or unexpectedly repeated match is an error. This edits the named file; it is not a C# syntax-aware transformation.
+
+## Environment and storage
+
+| Variable | Purpose |
+| --- | --- |
+| `UT_SRC` | Source project checkout for `kit-unity`; defaults to the current Git root. |
+| `UT_UNITY` | Explicit Unity executable path; otherwise discover the project version in standard editor locations. |
+| `UT_MIRROR` | Pin a run to one disposable mirror. Leave unset for pool selection. |
+| `UT_RUN_DIR` | Override a `kit-unity` result/log directory. |
+| `UT_MAX_EDITORS` | Override the pool's local batch editor cap. The default for an unconfigured pool is 2. |
+| `UT_EDITOR_LOG` | Override the editor log read by `kit-wait`. |
+| `UT_STATUS_FILE`, `UT_HISTORY_FILE` | Optional run-board JSON and JSONL history destinations. |
+| `GT_MIRRORS` | Maximum Unity slots planned by `kit-test`, default 6, bounded by pool/editor limits. |
+| `GT_TIMEOUT` | Seconds per .NET batch, default 300. |
+| `GT_HANG` | Seconds without a host result before the current test is treated as hung, default 60. |
+| `JOBS` | .NET build/test worker count; defaults from CPU count. |
+| `KIT_BASE` | Explicit branch comparison base for `kit-test`/`kit-asm`. |
+
+Default mirrors live at `~/UnityTests.noindex/<main-checkout>.tests`, with sibling copies ending in `-2`, `-3`, and so on. The neutral directory name is used on every OS; `.noindex` also avoids Spotlight indexing on macOS.
+
+`Library/kit-test/` contains this checkout's .NET build, result XML, logs, and last-failure records. `~/.cache/kit-test/<project-key>/` contains shared learning state, verdicts, and `runs.jsonl`. `~/.cache/kit-asm/ref` contains reference-build cache entries. Mirror logs/results live under each mirror's `Logs/` directory. These files can include source paths, test names, failure messages, and branch names.
+
+`KIT_CACHE_DIR` overrides the shared cache root (default `~/.cache`); the tools create `kit-test/` and `kit-asm/` beneath it. Use a fresh root for isolated validation or benchmarks without changing another checkout's learned state.
+
+Learned routing, catalogs, and verdict state are isolated beneath each project key. The key hashes the canonical main checkout path, so Git worktrees share state while unrelated repositories do not. Old global learned state is not imported.

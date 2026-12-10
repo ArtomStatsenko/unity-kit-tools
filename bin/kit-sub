@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Replace text in a file, failing unless it matches exactly once (BOM and line endings kept).
+
+  kit-sub FILE OLD NEW [OLD NEW …]  OLD/NEW literal strings; "@path" reads the text from a file,
+                                    "@@..." is a literal starting with @
+  kit-sub --all FILE OLD NEW …      replace every occurrence (at least one)
+  kit-sub --dry-run [--json] FILE OLD NEW …  validate and report counts without writing
+
+Pairs apply in order, each to the text the one before left; one that misses leaves the file untouched.
+
+Line endings in OLD/NEW follow the file's, so a multi-line OLD typed with \\n matches a CRLF file.
+"""
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import kit_help
+import kit_platform as platform
+
+
+def die(message):
+    sys.exit("✗ " + message)
+
+
+def text(value):
+    if value.startswith("@@"):
+        return value[1:]
+    if not value.startswith("@"):
+        return value
+    try:
+        return open(value[1:], encoding="utf-8-sig").read()
+    except (OSError, UnicodeDecodeError) as error:
+        die(f"can't read {value[1:]}: {error}")
+
+
+def main(args):
+    if args == ["--capabilities"] and kit_help.show("kit-sub", args, __doc__):
+        return
+    every = dry_run = as_json = False
+    while args and args[0] in ("--all", "--dry-run", "--json"):
+        flag, args = args[0], args[1:]
+        every |= flag == "--all"
+        dry_run |= flag == "--dry-run"
+        as_json |= flag == "--json"
+    if as_json and not dry_run:
+        die("--json requires --dry-run")
+    if args and args[0] in kit_help.HELP_FLAGS and kit_help.show("kit-sub", args[:1], __doc__):
+        return
+    if len(args) < 3 or len(args) % 2 == 0:
+        sys.exit(kit_help.render("kit-sub", details=__doc__))
+    path, pairs = args[0], [(text(args[i]), text(args[i + 1])) for i in range(1, len(args), 2)]
+    if not all(old for old, _ in pairs):
+        die("an old text is empty")  # "".count is everywhere: --all would put NEW between every two characters
+    try:
+        target, original, raw = platform.read_for_update(path)
+        src = raw.decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError) as error:
+        die(f"can't read {path}: {error}")
+    bom = raw.startswith(b"\xef\xbb\xbf")
+    # The file is searched as it is, so no line outside the match is rewritten; OLD/NEW take the
+    # file's line ending instead. shortcut: the majority ending wins, so a multi-line OLD across
+    # the minority lines of a mixed file gets 0 matches — replace those line by line.
+    crlf = src.count("\r\n") * 2 > src.count("\n")
+    counts = []
+    for n, (old, new) in enumerate(pairs, 1):
+        old, new = old.replace("\r\n", "\n"), new.replace("\r\n", "\n")
+        if crlf:
+            old, new = old.replace("\n", "\r\n"), new.replace("\n", "\r\n")
+        count = src.count(old)
+        if count == 0 or (count > 1 and not every):
+            which = f" #{n}" if len(pairs) > 1 else ""
+            die(f"{path}: {count} matches for the old text{which} (need {'1+' if every else 'exactly 1'}), nothing written")
+        src = src.replace(old, new)
+        counts.append(count)
+    if not dry_run:
+        platform.write_checked(target, original, (b"\xef\xbb\xbf" if bom else b"") + src.encode("utf-8"))
+    if as_json:
+        print(json.dumps({"schema_version": 1, "tool": "kit-sub", "action": "preview", "exit_code": 0, "file": path, "counts": counts, "total": sum(counts)}, ensure_ascii=True))
+    else:
+        print(f"✓ {path}: {sum(counts)} {'would be replaced' if dry_run else 'replaced'}" + (f" ({' + '.join(map(str, counts))})" if len(counts) > 1 else ""))
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    flags = []
+    for arg in args:
+        if arg not in ("--all", "--dry-run", "--json"): break
+        flags.append(arg)
+    if "--json" in flags and "--dry-run" in flags:
+        try:
+            code = main(args) or 0
+        except (SystemExit, OSError, UnicodeError, ValueError, KeyError) as error:
+            message = str(error).removeprefix("✗ ")
+            print(json.dumps({"schema_version": 1, "tool": "kit-sub", "action": "preview", "exit_code": 1, "error": message}, ensure_ascii=True))
+            code = 1
+        sys.exit(code)
+    try:
+        sys.exit(main(args))
+    except OSError as error:
+        sys.exit("✗ " + str(error))

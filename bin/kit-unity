@@ -1,0 +1,1208 @@
+#!/usr/bin/env python3
+"""Run Unity tests in a disposable project mirror on Windows, Linux, or macOS.
+
+  kit-unity [EditMode|PlayMode] [name ...] [-n NS] [-c CATEGORY] [options]
+  kit-unity [EditMode|PlayMode] --all          every test (Integration excluded)
+  kit-unity --failed                         last failures from this checkout
+  kit-unity --exact FULL_NAME                one literal test case; repeat to select several
+  kit-unity --names FILE                     exact test names, one per line
+  kit-unity -a ASSEMBLY                      whole test assemblies
+  kit-unity report [platform] [name ...]     last failures, messages and stacks
+  kit-unity log [platform] [--errors]        last log path or compile errors
+  kit-unity status [--wait]                  current pool runs / await this run
+  kit-unity kill [--all]                     stop this checkout / entire pool
+  kit-unity pool N [--max-editors K]          make 2–8 mirrors and optionally set this pool's editor cap
+
+  --timeout SEC    stop the editor after whole seconds, exit 5
+  --no-wait        exit 1 instead of waiting for a busy mirror
+  --progress       print phase changes and a progress line each minute
+  -q, --quiet      omit progress
+  --dry-run        print Unity arguments and run nothing
+
+Names and namespaces OR; categories AND with them. Names are regexes, or their
+literal form when needed; comma separates names except inside parameter lists.
+-a does not mix with names, -n, --names or --failed. Integration tests are excluded
+unless -c Integration is explicit. A whole run requires --all.
+Direct kit-unity runs do not read .kit-test-ignore; use kit-test for project-level
+persistent exclusions (including kit-test --unity --all).
+
+UT_SRC: project checkout (default: current Git root)
+UT_MIRROR: pin one mirror and wait for it (unset: nearest free project pool member)
+UT_RUN_DIR: this run's logs/results (default: per checkout under the primary mirror)
+UT_UNITY: editor executable (default: matching ProjectVersion.txt in Unity Hub)
+UT_MAX_EDITORS: override this pool's editor cap (default: 2)
+UT_STATUS_FILE / UT_HISTORY_FILE: optional board JSON / run history JSONL
+
+Exit: 0 passed, 1 usage/busy/unsafe mirror, 2 failures, 3 run never started or
+unreadable results, 4 no match (including a typed name matching nothing), 5 timeout,
+143 cooperative stop.
+"""
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+import xml.etree.ElementTree as ET
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import kit_platform as platform
+import kit_help
+from kit_help import parts
+
+import kit_report as reporter
+
+
+class StopRequested(Exception):
+    pass
+
+
+def check_stop():
+    if platform.stop_requested():
+        raise StopRequested
+
+
+def die(message):
+    raise ValueError(message)
+
+
+def read(path, default=''):
+    try:
+        return Path(path).read_text(encoding='utf-8').strip()
+    except (OSError, UnicodeError):
+        return default
+
+
+def write(path, value):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(str(value) + '\n', encoding='utf-8')
+
+
+def checked_process(args, env=None):
+    check_stop()
+    child = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, errors='surrogateescape', encoding="utf-8")
+    child_identity = platform.process_identity(child.pid)
+    try:
+        while True:
+            try:
+                stdout, stderr = child.communicate(timeout=.1)
+                return subprocess.CompletedProcess(args, child.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                check_stop()
+    finally:
+        if child.poll() is None:
+            platform.stop_process_tree(child.pid, identity=child_identity)
+            child.communicate()
+
+
+def git(src, *args):
+    return checked_process(['git', '-C', str(src), *args])
+
+
+def fmt(seconds):
+    seconds = max(0, seconds)
+    if seconds < 1:
+        return f'{seconds * 1000:.0f}ms'
+    if seconds < 10 and seconds != int(seconds):
+        return f'{seconds:.2f}s'
+    if seconds < 60:
+        return f'{seconds:.0f}s'
+    if seconds < 3600:
+        return f'{int(seconds // 60)}m{int(seconds % 60):02d}s'
+    return f'{int(seconds // 3600)}h{int(seconds // 60 % 60):02d}m'
+
+
+def literal(value):
+    return re.sub(r'([^a-zA-Z0-9_])', r'\\\1', value).replace(r'\;', r'\x3B')
+
+
+def name_pattern(name):
+    escaped = literal(name)
+    try:
+        return escaped if ';' in name else name if (name.startswith('^(?:') and name.endswith('[.(]')) or re.search(name, name) else f'(?:{name}|{escaped})'
+    except re.error:
+        return escaped
+
+
+class Options:
+    def __init__(self, argv):
+        self.command = self.platform = ''
+        self.names, self.namespaces, self.assemblies, self.categories = [], [], [], []
+        self.names_file = ''
+        self.exact = []
+        self.timeout, self.pool_size = 0, 0
+        self.max_editors = None
+        self.all = self.dry_run = self.errors = self.until_done = self.json = False
+        self.wait, self.progress = True, 'auto'
+        args = iter(argv)
+        seen = set()
+        for arg in args:
+            key, equals, attached = arg.partition('=')
+            seen.add(key)
+            def value():
+                found = attached if equals else next(args, None)
+                if found is None or found == '':
+                    die(f'{key} needs a value')
+                return found
+            if key in ('-n', '--namespace', '-a', '--assembly', '-c', '--category'):
+                target = self.namespaces if key in ('-n', '--namespace') else self.assemblies if key in ('-a', '--assembly') else self.categories
+                target.extend(parts(value()))
+            elif key == '--exact':
+                name = value()
+                if not name.strip() or len(name.splitlines()) != 1 or name != name.rstrip('\r\n'):
+                    die('--exact needs one full test name per argument')
+                self.exact.append(name)
+            elif key == '--names':
+                self.names_file = value()
+                if not Path(self.names_file).is_file():
+                    die('--names needs a file of test names')
+            elif key == '--timeout':
+                found = value()
+                if not found.isdecimal():
+                    die('--timeout needs whole seconds')
+                self.timeout = int(found)
+            elif key == '--max-editors':
+                count = value()
+                if self.max_editors is not None or count not in tuple(map(str, range(1, 9))):
+                    die('--max-editors needs one value from 1 to 8')
+                self.max_editors = int(count)
+            elif arg in ('--progress', '-q', '--quiet'):
+                setting = 'on' if arg == '--progress' else 'off'
+                if self.progress not in ('auto', setting):
+                    die('--progress and -q contradict')
+                self.progress = setting
+            elif arg == '--all': self.all = True
+            elif arg == '--no-wait': self.wait = False
+            elif arg == '--dry-run': self.dry_run = True
+            elif arg == '--json': self.json = True
+            elif arg == '--errors': self.errors = True
+            elif arg == '--wait': self.until_done = True
+            elif arg in ('--failed', 'status', 'kill', 'report', 'log', 'pool'):
+                if self.command: die(f"can't mix {self.command} and {arg}")
+                self.command = 'failed' if arg == '--failed' else arg
+                if arg == 'pool':
+                    count = value()
+                    if count not in tuple(map(str, range(2, 9))): die('pool takes how many mirrors: 2 to 8')
+                    self.pool_size = int(count)
+            elif arg.startswith('-'): die(f'unknown flag: {arg}')
+            elif not self.platform and arg.lower() in ('editmode', 'playmode'):
+                self.platform = 'EditMode' if arg.lower() == 'editmode' else 'PlayMode'
+            else:
+                self.names.extend(parts(arg))
+        if self.max_editors is not None and (self.command != 'pool' or self.max_editors > self.pool_size):
+            die('--max-editors K requires pool N with 1 <= K <= N')
+        if self.exact and (self.command or self.names or self.names_file or self.namespaces or self.assemblies or self.all):
+            die('--exact selects literal test cases and cannot be combined with another name or assembly selection')
+        if self.command in ('status', 'kill', 'pool', 'report', 'log'):
+            if self.dry_run: die(f"{self.command} doesn't support --dry-run")
+            if self.command in ('status', 'kill', 'pool') and self.has_scope():
+                die(f"{self.command} doesn't take a scope")
+            if self.all and self.command != 'kill': die(f"{self.command} doesn't support --all")
+            if seen.intersection(('--timeout', '--no-wait', '--progress', '-q', '--quiet')):
+                die(f"{self.command} doesn't take run options")
+            if self.command in ('report', 'log') and (self.namespaces or self.categories or self.assemblies or self.names_file):
+                die(f'{self.command} takes a platform and names (report) or --errors (log), no other scope')
+            if self.command == 'log' and self.names: die('log takes no names: kit-unity report NAME for a test failure')
+        if self.command == 'failed' and (self.has_scope() or self.all):
+            die("--failed doesn't mix with a scope — just kit-unity --failed")
+        if self.errors and self.command != 'log': die('--errors goes with log: kit-unity log --errors')
+        if self.until_done and self.command != 'status': die('--wait goes with status: kit-unity status --wait')
+
+    def has_scope(self):
+        return bool(self.platform or self.names or self.namespaces or self.assemblies or self.categories or self.names_file)
+
+
+class Scope:
+    def __init__(self, options, run_dir):
+        self.options = options
+        self.platform = options.platform or 'EditMode'
+        self.pairs, self.ordered = [], []
+        self.filter = self.unity_filter = self.assembly_names = ''
+        names = list(options.names)
+        if options.command == 'failed':
+            rows = read(run_dir / 'last-failed').splitlines()
+            if not rows or rows[0] not in ('EditMode', 'PlayMode'):
+                die('no fail list — do a normal run first')
+            self.platform, names = rows[0], rows[1:]
+            if names == ['!retry-unavailable']:
+                die('last run did not produce a reliable fail list; run the original scope again')
+            if not names:
+                return
+        if options.assemblies:
+            if names or options.namespaces or options.names_file or options.command == 'failed':
+                die("-a runs whole assemblies: it doesn't mix with names, -n, --names or --failed")
+            self.assembly_names = ';'.join(options.assemblies)
+            self.filter = 'assemblies ' + ','.join(options.assemblies)
+        if options.exact or options.names_file or options.command == 'failed':
+            if options.names_file and (names or options.namespaces or options.command == 'failed'):
+                die("--names doesn't mix with names, -n or --failed")
+            rows = Path(options.names_file).read_text(encoding='utf-8').splitlines() if options.names_file else options.exact or names
+            self.ordered = list(dict.fromkeys(row for row in rows if row.strip()))
+            if not self.ordered: die('the test names file is empty')
+            self.filter = f'{len(self.ordered)} exact names' if options.exact else f'{len(self.ordered)} names from {Path(options.names_file).name}' if options.names_file else f'{len(self.ordered)} failed last time'
+        elif not options.assemblies:
+            picks, excludes, labels = [], [], []
+            for name in names:
+                labels.append(name)
+                if name.startswith('!'):
+                    excludes.append(name)
+                else:
+                    pattern = name_pattern(name)
+                    picks.append(pattern)
+                    self.pairs.append((name, pattern))
+            for namespace in options.namespaces:
+                pattern = '^' + literal(namespace) + r'\.'
+                labels.append(pattern)
+                picks.append(pattern)
+                self.pairs.append(('-n ' + namespace, pattern))
+            self.filter = ';'.join(labels)
+            self.unity_filter = (picks[0] if len(picks) == 1 else '|'.join('(?:' + p + ')' for p in picks)) if picks else ''
+            self.unity_filter = ';'.join(filter(None, [self.unity_filter, *excludes]))
+        # kit-test supplies its project ignore/selection filter for every Unity wave, including retries.
+        restriction = os.environ.get('GT_TEST_FILTER', '')
+        excluded = os.environ.get('GT_TEST_EXCLUDE', '')
+        if restriction or excluded:
+            had_ordered = bool(self.ordered)
+            self.ordered = [name for name in self.ordered
+                            if (not restriction or re.search(restriction, name))
+                            and (not excluded or not re.search(excluded, name))]
+            if restriction:
+                self.unity_filter = (f'(?={restriction})(?:{self.unity_filter})'
+                                     if self.unity_filter else restriction)
+            if excluded:
+                # NUnit includes a matching suite's children: a negative lookahead cannot veto them.
+                self.unity_filter = ';'.join(filter(None, [self.unity_filter, '!' + excluded]))
+            if had_ordered and not self.ordered:
+                self.unity_filter = '(?!)'
+        self.category = ';'.join([*options.categories, *([] if 'Integration' in options.categories else ['!Integration'])])
+
+    def arguments(self, mirror, run_dir, ordered_path=None):
+        args = ['-batchmode', '-runTests', '-projectPath', str(mirror), '-testPlatform', self.platform,
+                '-testResults', str(run_dir / f'results-{self.platform}.xml'), '-logFile', str(run_dir / f'unity-{self.platform}.log'), '-silent-crashes']
+        if self.platform == 'EditMode': args.append('-nographics')
+        args.extend(['-testCategory', self.category])
+        if self.unity_filter: args.extend(['-testFilter', self.unity_filter])
+        if ordered_path: args.extend(['-orderedTestListFile', str(ordered_path)])
+        if self.assembly_names: args.extend(['-assemblyNames', self.assembly_names])
+        # Separate simultaneous kit-test runs' performance results (the package otherwise shares a global XML).
+        if os.environ.get('GT_RUN_ID'):
+            args.extend(['-perfTestResults', str(run_dir / f'performance-{self.platform}.json')])
+        return args
+
+    def key(self):
+        return hashlib.md5('|'.join([self.platform, self.unity_filter, self.category, self.assembly_names, '\n'.join(self.ordered)]).encode()).hexdigest()
+
+
+def remove(path):
+    path = Path(path)
+    if path.is_symlink() or path.is_file(): path.unlink()
+    elif path.exists(): shutil.rmtree(path)
+
+
+def snapshot(src):
+    index = git(src, 'rev-parse', '--git-path', 'index')
+    if index.returncode: return ''
+    index_path = Path(index.stdout.strip())
+    if not index_path.is_absolute(): index_path = src / index_path
+    with tempfile.TemporaryDirectory(prefix='kit-unity-index-') as folder:
+        target = Path(folder) / 'index'
+        env = dict(os.environ, GIT_INDEX_FILE=str(target))
+        args = ['git', '-C', str(src)]
+        seed = ''
+        if index_path.exists():
+            shutil.copyfile(index_path, target)
+            staged = checked_process([*args, 'write-tree'], env=env)
+            if staged.returncode: return ''  # an unmerged index needs a content-based mirror sync
+            seed = staged.stdout.strip()
+            target.unlink()
+        # Rebuild entries without stat caches: Windows ctime is creation time, so restored size/mtime can hide edits.
+        initialized = checked_process([*args, 'read-tree', seed] if seed else [*args, 'read-tree', '--empty'], env=env)
+        if initialized.returncode: return ''
+        added = checked_process([*args, 'add', '-A'], env=env)
+        if added.returncode: return ''
+        tree = checked_process([*args, 'write-tree'], env=env)
+        return tree.stdout.strip() if not tree.returncode else ''
+
+
+def date_sources(src):
+    pending = set(git(src, 'ls-files', '-z').stdout.split('\0')) - {''}
+    pending -= {row[3:] for row in git(src, 'status', '--porcelain', '-z', '--untracked-files=all', '--no-renames').stdout.split('\0') if len(row) > 3}
+    log = git(src, '-c', 'core.quotePath=false', 'log', '-c', '--format=%x00%ct', '--name-only', '--no-renames')
+    dated, when = 0, 0
+    next_stop_check = 0.0
+    for row in log.stdout.splitlines():
+        now = time.monotonic()
+        if now >= next_stop_check:
+            check_stop()
+            next_stop_check = now + 0.1
+        if row.startswith('\0'):
+            when = int(row[1:])
+            continue
+        if row not in pending: continue
+        pending.remove(row)
+        path = src / row
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) and not path.is_symlink() and int(info.st_mtime) != when:
+            os.utime(path, (when, when))
+            dated += 1
+        if not pending: break
+    check_stop()
+    return dated
+
+
+PROTECTED = {'Library', 'Temp', 'Logs', 'obj', 'Build', 'Builds', 'UserSettings'}
+
+
+def excluded(relative):
+    parts = relative.parts
+    return (parts[0] in PROTECTED or '.git' in parts or '.worktrees' in parts
+            or ('.claude', 'worktrees') in zip(parts, parts[1:]) or relative.suffix in ('.csproj', '.sln'))
+
+
+def validate_mirror(src, mirror):
+    mirror = Path(mirror)
+    if mirror.is_symlink(): die(f'the mirror is a symbolic link: {mirror}')
+    source, target = src.resolve(), mirror.resolve()
+    if source == target or source in target.parents or target in source.parents:
+        die(f'the mirror overlaps the source project: {mirror}')
+    if (mirror / '.git').exists(): die(f'{mirror} is a git checkout — not syncing over it (check UT_MIRROR)')
+    if mirror.exists() and any(mirror.iterdir()):
+        if not (mirror / 'Logs' / '.kit-unity-mirror').is_file():
+            die(f'{mirror} has no disposable-mirror marker — not syncing over it')
+    for path in (mirror / 'Logs', mirror / 'Temp'):
+        if path.is_symlink(): die(f'unsafe mirror directory symlink: {path}')
+
+
+def same_content(source, target):
+    with source.open('rb') as left, target.open('rb') as right:
+        while True:
+            check_stop()
+            a, b = left.read(1024 * 1024), right.read(1024 * 1024)
+            if a != b: return False
+            if not a: return True
+
+
+def copy_content(source, target):
+    with source.open('rb') as left, target.open('wb') as right:
+        while True:
+            check_stop()
+            chunk = left.read(1024 * 1024)
+            if not chunk: break
+            right.write(chunk)
+    shutil.copystat(source, target)
+
+
+def mirror_manifest(path, project):
+    raw = path.read_bytes()
+    manifest = json.loads(raw)
+    changed = False
+    dependencies = manifest.get('dependencies', {})
+    for name, version in dependencies.items():
+        if not isinstance(version, str) or not version.startswith('file:') or os.path.isabs(version[5:]):
+            continue
+        package = (path.parent / version[5:]).resolve()
+        if not package.is_relative_to(project.resolve()):
+            dependencies[name] = 'file:' + package.as_posix()
+            changed = True
+    if changed:
+        return (json.dumps(manifest, indent=2, ensure_ascii=False) + '\n').encode()
+
+
+def sync_mirror(src, mirror, tree=''):
+    started = time.monotonic()
+    held = read(mirror / 'Logs' / 'last-src')
+    if held and held != str(src): print(f'sync    the mirror held {held} — copying what differs')
+    previous = read(mirror / 'Logs' / 'last-tree')
+    delta = git(src, 'diff', '--name-only', '-z', '--no-renames', previous, tree) if previous and tree else None
+    known = delta is not None and delta.returncode == 0
+    differs = set(delta.stdout.split('\0')) if known else set()
+    listed = git(src, 'ls-tree', '-r', '-z', '--name-only', tree) if known else None
+    tracked = set(listed.stdout.split('\0')) if listed is not None and not listed.returncode else None
+    copied = 0
+    next_stop_check = started
+
+    def sync_dir(source, target, relative=Path()):
+        nonlocal copied, next_stop_check
+        if target.is_symlink() or target.is_file(): remove(target)
+        target.mkdir(parents=True, exist_ok=True)
+        entries = {p.name: p for p in source.iterdir()}
+        for destination in target.iterdir():
+            child_relative = relative / destination.name
+            if not excluded(child_relative) and destination.name not in entries:
+                remove(destination)
+        for name, source_path in entries.items():
+            now = time.monotonic()
+            if now >= next_stop_check:
+                check_stop()
+                next_stop_check = now + 0.1
+            rel, destination = relative / name, target / name
+            if excluded(rel): continue
+            if rel.as_posix() == 'Packages/manifest.json' and source_path.is_file():
+                manifest = mirror_manifest(source_path, src)
+                if manifest is not None:
+                    if destination.is_symlink() or not destination.is_file() or destination.read_bytes() != manifest:
+                        remove(destination)
+                        destination.write_bytes(manifest)
+                        copied += 1
+                    continue
+            if source_path.is_symlink():
+                link = os.readlink(source_path)
+                if not destination.is_symlink() or os.readlink(destination) != link:
+                    remove(destination)
+                    destination.symlink_to(link, target_is_directory=source_path.is_dir())
+                    copied += 1
+            elif source_path.is_dir():
+                sync_dir(source_path, destination, rel)
+            elif source_path.is_file():
+                info = source_path.stat()
+                was = destination.stat() if destination.is_file() and not destination.is_symlink() else None
+                key = rel.as_posix()
+                compare = not known or tracked is None or key not in tracked or key in differs
+                changed = was is None or was.st_size != info.st_size or was.st_mtime_ns != info.st_mtime_ns
+                # A prior copy can deliberately have a newer mtime to trigger Unity's importer.
+                if (compare or changed) and was and was.st_size == info.st_size:
+                    changed = not same_content(source_path, destination)
+                if changed:
+                    remove(destination)
+                    copy_content(source_path, destination)
+                    # Unity must observe a timestamp change even for versions committed in the same second.
+                    if was and (compare or was.st_mtime_ns == info.st_mtime_ns):
+                        now = max(time.time_ns(), was.st_mtime_ns + 1_000_000_000)
+                        os.utime(destination, ns=(now, now))
+                    copied += 1
+    # A cancelled or failed copy leaves a partial mirror; publish its identity only when complete.
+    for marker in ('last-src', 'last-tree'):
+        with contextlib.suppress(FileNotFoundError): (mirror / 'Logs' / marker).unlink()
+    sync_dir(src, mirror)
+    check_stop()
+    if tree:
+        write(mirror / 'Logs' / 'last-tree', tree)
+    write(mirror / 'Logs' / 'last-src', src)
+    print(f'sync    ✓ {copied} {"file" if copied == 1 else "files"} · {fmt(time.monotonic() - started)}')
+    return copied
+
+
+def identity(pid):
+    return platform.process_identity(int(pid))
+
+
+def owned_record(lock):
+    try:
+        record = json.loads(read(lock / 'owner.json'))
+        pid = int(record['pid'])
+        current = identity(pid)
+        if current is None or current != record.get('identity'): return None
+        command = platform.process_command(pid)
+        if not command or 'kit-unity' not in command: return None
+        return record
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def editor_records(mirror):
+    matches = []
+    expected = os.path.normcase(str(mirror.resolve()))
+    for pid, _, command in platform.processes():
+        try:
+            args = shlex.split(command, posix=os.name != 'nt')
+        except ValueError:
+            continue
+        for index, arg in enumerate(args[:-1]):
+            if arg.lower() == '-projectpath':
+                found = args[index + 1].strip('\"\'')
+                if os.path.normcase(str(Path(found).resolve())) == expected:
+                    matches.append(pid)
+                    break
+    return matches
+
+
+def generation(path):
+    try:
+        info = path.stat()
+        return info.st_ino, info.st_mtime_ns, read(path / 'owner.json')
+    except OSError:
+        return None
+
+
+def reclaim(lock, mirror=None):
+    before = generation(lock)
+    if before is None: return False
+    if time.time() - lock.stat().st_mtime <= 10: return False
+    if owned_record(lock): return False
+    if mirror is not None and editor_records(mirror): return False
+    # Legacy pid files without creation identities are never trusted for killing; a visible live PID blocks reclamation.
+    for name in ('wrapper', 'unity'):
+        found = read(lock / name)
+        if found.isdecimal() and platform.process_command(int(found)) is not None:
+            return False
+    if generation(lock) != before: return False
+    remove(lock)
+    if mirror is not None:
+        with contextlib.suppress(FileNotFoundError): (mirror / 'Temp' / 'UnityLockfile').unlink()
+    return True
+
+
+class Run:
+    def __init__(self, options):
+        self.options = options
+        top = git('.', 'rev-parse', '--show-toplevel').stdout.strip()
+        self.src = Path(os.environ.get('UT_SRC') or top or '.').absolute()
+        common = git(self.src, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+        main = Path(common.stdout.strip()).parent if not common.returncode else self.src
+        self.primary = Path(os.environ.get('UT_MIRROR') or platform.mirror_path(main)).absolute()
+        self.pinned = bool(os.environ.get('UT_MIRROR'))
+        digest = hashlib.md5(str(self.src).encode()).hexdigest()[:6]
+        self.run_dir = Path(os.environ.get('UT_RUN_DIR') or self.primary / 'Logs' / f'{self.src.name}-{digest}').absolute()
+        self.mirror = self.primary
+        self.source_lock = self.run_dir / '.source.lock'
+        self.lock = self.mirror / 'Logs' / '.run.lock'
+        self.token = uuid.uuid4().hex
+        self.held = []
+        self.child = self.watchdog = None
+        self.child_identity = None
+        self.wait_mark = self.primary.parent / '.waiting' / str(os.getpid())
+        self.tree = ''
+        self.command_details = {}
+        self.scope = None
+        self.started = int(time.time())
+
+    def members(self):
+        return [self.primary, *sorted((path for path in self.primary.parent.glob(self.primary.name + '-*')
+                                      if path.name[len(self.primary.name) + 1:].isdecimal() and (path / 'ProjectSettings').is_dir()), key=str)]
+
+    def owner(self):
+        return dict(pid=os.getpid(), identity=identity(os.getpid()), token=self.token, src=str(self.src), run_dir=str(self.run_dir), started=self.started)
+
+    def take(self, lock):
+        try: lock.mkdir()
+        except FileExistsError: return False
+        self.held.append(lock)
+        write(lock / 'owner.json', json.dumps(self.owner()))
+        write(lock / 'wrapper', os.getpid())
+        write(lock / 'src', self.src)
+        write(lock / 'started', self.started)
+        return True
+
+    def transaction(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path.open('a+b')
+
+    def acquire_source(self):
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        said = False
+        while True:
+            check_stop()
+            with self.transaction(self.run_dir / '.source.mutex') as handle, platform.file_lock(handle):
+                if self.take(self.source_lock): return
+                reclaim(self.source_lock)
+            if not self.options.wait: die('another run of this checkout is on')
+            if not said: print('→ waiting for the other run of this checkout', flush=True)
+            said = True
+            time.sleep(1)
+
+    def distance(self, mirror):
+        tree = read(mirror / 'Logs' / 'last-tree')
+        distance = 999999
+        if tree and self.tree:
+            result = git(self.src, 'diff', '--name-only', '-z', tree, self.tree)
+            if not result.returncode: distance = result.stdout.count('\0')
+        return distance, read(mirror / 'Logs' / 'last-src') != str(self.src)
+
+    def acquire(self):
+        cap = platform.max_editors(self.primary)
+        pressure = platform.memory_status().get('pressure')
+        if pressure is None or pressure >= 4:
+            cap = 1
+        self.primary.parent.mkdir(parents=True, exist_ok=True)
+        self.tree = snapshot(self.src)
+        said = False
+        while True:
+            check_stop()
+            with self.transaction(self.primary.parent / '.editors.mutex') as handle, platform.file_lock(handle):
+                for member in self.members():
+                    reclaim(member / 'Logs' / '.run.lock', member)
+                for old in self.primary.parent.glob('*/Logs/.run.lock'):
+                    if (old.parent / '.kit-unity-mirror').is_file():
+                        reclaim(old, old.parent.parent)
+                editors = 0
+                for lock in self.primary.parent.glob('*/Logs/.run.lock'):
+                    # A young/unreadable or legacy lock consumes capacity too; uncertainty must not oversubscribe editors.
+                    if lock.is_dir(): editors += 1
+                if editors < cap:
+                    candidates = [self.primary] if self.pinned else self.members()
+                    free = [member for member in candidates if not (member / 'Logs' / '.run.lock').exists() and not editor_records(member)]
+                    for member in sorted(free, key=lambda member: (self.distance(member), str(member))):
+                        validate_mirror(self.src, member)
+                        (member / 'Logs').mkdir(parents=True, exist_ok=True)
+                        write(member / 'Logs' / '.kit-unity-mirror', 'kit-unity disposable mirror')
+                        lock = member / 'Logs' / '.run.lock'
+                        if self.take(lock):
+                            self.mirror, self.lock = member, lock
+                            with contextlib.suppress(FileNotFoundError): self.wait_mark.unlink()
+                            return
+            if not self.options.wait: die('no free mirror within the editor cap')
+            if not said: print('→ waiting for the running run', flush=True)
+            said = True
+            write(self.wait_mark, os.environ.get('GT_RUN_ID', ''))
+            time.sleep(1)
+
+    def board(self, fields, new=False):
+        path = os.environ.get('UT_STATUS_FILE')
+        history = os.environ.get('UT_HISTORY_FILE')
+        if not path: return
+        path = Path(path)
+        with self.transaction(Path(str(path) + '.lock')) as handle, platform.file_lock(handle):
+            try: record = json.loads(read(path))
+            except ValueError: record = {}
+            if new:
+                if history and record:
+                    history_path = Path(history)
+                    with self.transaction(Path(history + '.lock')) as hlock, platform.file_lock(hlock):
+                        with history_path.open('a', encoding='utf-8') as target: target.write(json.dumps(record) + '\n')
+                record = {}
+            elif record.get('pid') not in (None, os.getpid()):
+                if history and 'exit' in fields:
+                    with self.transaction(Path(history + '.lock')) as hlock, platform.file_lock(hlock):
+                        lines = read(history).splitlines()
+                        for index in range(len(lines) - 1, -1, -1):
+                            try: entry = json.loads(lines[index])
+                            except ValueError: continue
+                            if entry.get('pid') == os.getpid() and entry.get('started') == self.started:
+                                lines[index] = json.dumps(dict(entry, **fields))
+                                atomic_text(Path(history), '\n'.join(lines) + '\n')
+                                break
+                return
+            record.update(fields)
+            atomic_text(path, json.dumps(record, ensure_ascii=False))
+
+    def close(self):
+        if self.child and self.child.poll() is None:
+            platform.stop_process_tree(self.child.pid, identity=self.child_identity)
+            self.child.wait()
+        if self.watchdog and self.watchdog.poll() is None:
+            self.watchdog.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired): self.watchdog.wait(timeout=5)
+        for path in reversed(self.held):
+            try:
+                if json.loads(read(path / 'owner.json')).get('token') == self.token: remove(path)
+            except (OSError, ValueError): pass
+        with contextlib.suppress(FileNotFoundError): self.wait_mark.unlink()
+
+    def make_pool(self):
+        primary = platform.pool_primary(self.primary)
+        if primary != self.primary:
+            die(f'{self.primary} is a pool member — use its primary mirror {primary} to configure the pool')
+        self.command_details = dict(requested_size=self.options.pool_size, created=[], existing=[str(self.primary)])
+        if not (self.primary / 'ProjectSettings').is_dir(): die(f'no mirror yet at {self.primary} — do one run first')
+        validate_mirror(self.src, self.primary)
+        with self.transaction(self.primary.parent / '.editors.mutex') as handle, platform.file_lock(handle):
+            if editor_records(self.primary): die('an editor is using the mirror — make the pool when it is idle')
+            if not self.take(self.primary / 'Logs' / '.run.lock'): die('the mirror is busy — make the pool when it is idle')
+        configured = self.options.max_editors or platform.configured_max_editors(self.primary)
+        effective = platform.max_editors(self.primary, configured)
+        copy_file = shutil.copy2
+        if sys.platform == 'darwin':
+            import ctypes
+            clone = ctypes.CDLL('/usr/lib/libSystem.B.dylib').clonefile
+
+            def copy_file(source, destination):
+                if clone(os.fsencode(source), os.fsencode(destination), 0) == 0:
+                    return destination
+                return shutil.copy2(source, destination)
+
+        for number in range(2, self.options.pool_size + 1):
+            check_stop()
+            target = Path(str(self.primary) + '-' + str(number))
+            if target.exists():
+                validate_mirror(self.src, target)
+                self.command_details['existing'].append(str(target))
+                print(f'✓ {target.name} is there')
+                continue
+            temporary = Path(str(self.primary) + '.cloning-' + self.token)
+            try:
+                shutil.copytree(self.primary, temporary, symlinks=True, copy_function=copy_file,
+                                ignore=shutil.ignore_patterns('Logs', 'UnityLockfile'))
+                write(temporary / 'Logs' / '.kit-unity-mirror', 'kit-unity disposable mirror')
+                for name in ('last-src', 'last-tree'):
+                    if (self.primary / 'Logs' / name).exists(): shutil.copyfile(self.primary / 'Logs' / name, temporary / 'Logs' / name)
+                temporary.rename(target)
+                self.command_details['created'].append(str(target))
+            finally:
+                remove(temporary)
+        size = len(self.members())
+        for number in range(2, self.options.pool_size + 1):
+            member = Path(str(self.primary) + '-' + str(number))
+            atomic_text(member / platform.POOL_MEMBER, '')
+        if self.options.max_editors is not None:
+            atomic_text(self.primary / platform.POOL_MAX_EDITORS, f'{configured}\n')
+        self.command_details.update(status='complete', size=size, max_editors=effective, configured_max_editors=configured)
+        print(f'✓ pool of {size} mirrors · editor cap {effective} · a run takes the free one nearest its checkout')
+
+    def status(self):
+        code, mirrors = 0, []
+        members = self.members()
+        for member in members:
+            lock = member / 'Logs' / '.run.lock'
+            owner = owned_record(lock) if lock.is_dir() else None
+            editors = editor_records(member)
+            prefix = member.name + '  ' if len(members) > 1 else ''
+            item = dict(mirror=str(member), state='idle')
+            if not lock.exists() and not editors:
+                lines = ['✓ idle']
+            elif not owner and not editors:
+                item['state'] = 'stuck'
+                lines = ['✗ lock is stuck — no verified processes']
+                code = 2
+            else:
+                label = read(lock / 'label')
+                log_name = read(lock / 'log')
+                log = Path(log_name) if log_name else None
+                silent = time.time() - log.stat().st_mtime if log and log.is_file() else 0
+                age = time.time() - float(read(lock / 'started', str(time.time())))
+                pid = (owner or {}).get('pid', editors[0] if editors else None)
+                phase = read(lock / 'phase', 'running')
+                item.update(state='possibly_hung' if silent >= 120 else 'running', label=label, pid=pid,
+                            phase=phase, elapsed_sec=age, log=log_name or None)
+                lines = [('✗ looks hung' if silent >= 120 else '● running') + ('  ' + label if label else ''),
+                         f'  pid {pid} · {phase} · for {fmt(age)}']
+                if silent >= 120: lines.append(f"  log's gone quiet for {fmt(silent)}")
+                code = max(code, 2 if silent >= 120 else 1)
+            if self.options.json:
+                mirrors.append(item)
+            else:
+                print(prefix + '\n'.join(lines))
+        if self.options.json:
+            return reporter.json_result('kit-unity', 'status', code, mirrors=mirrors)
+        return code
+
+    def kill(self):
+        result = 0
+        self.command_details = dict(scope='all' if self.options.all else 'checkout', mirrors=[])
+        for member in self.members():
+            lock = member / 'Logs' / '.run.lock'
+            if not lock.exists(): continue
+            item = dict(mirror=str(member))
+            self.command_details['mirrors'].append(item)
+            if member.is_symlink() or (member / 'Logs').is_symlink() or not (member / 'Logs' / '.kit-unity-mirror').is_file():
+                item['status'] = 'unsafe_mirror'
+                print(f'✗ {member.name}: not a marked disposable mirror; no process or lock changed')
+                result = 1
+                continue
+            before = generation(lock)
+            owner = owned_record(lock)
+            source = read(lock / 'src')
+            if not self.options.all and source and source != str(self.src):
+                item.update(status='other_checkout', source=source)
+                print(f"· another checkout's run ({source}) · kit-unity kill --all stops it too")
+                continue
+            if owner:
+                platform.stop_process_tree(owner['pid'], identity=owner['identity'])
+                item.update(status='stop_requested', pid=owner['pid'])
+                if self.options.json:
+                    with contextlib.suppress(OSError):
+                        if identity(owner['pid']) != owner['identity']: item['status'] = 'stopped'
+                source_lock = Path(owner.get('run_dir', self.run_dir)) / '.source.lock'
+                try:
+                    if json.loads(read(source_lock / 'owner.json')).get('token') == owner['token']:
+                        remove(source_lock)
+                except (OSError, ValueError):
+                    pass
+            elif editor_records(member):
+                item['status'] = 'unverified_editor'
+                print(f'✗ {member.name}: editor is running without a verified owner; no process killed')
+                result = 1
+                continue
+            elif any(read(lock / name).isdecimal() and platform.process_command(int(read(lock / name))) is not None for name in ('wrapper', 'unity')):
+                item['status'] = 'unverified_pid'
+                print(f'✗ {member.name}: lock contains an unverified live PID; no process killed')
+                result = 1
+                continue
+            if not owner: item['status'] = 'stale_lock'
+            if generation(lock) == before:
+                remove(lock)
+                with contextlib.suppress(FileNotFoundError): (member / 'Temp' / 'UnityLockfile').unlink()
+        self.command_details['status'] = 'complete' if not result else 'partial'
+        print('✓ idle' if not result else '✗ some runs could not be stopped safely')
+        return result
+
+    def wait_run(self):
+        said = False
+        while self.source_lock.exists():
+            check_stop()
+            owner = owned_record(self.source_lock)
+            if not owner and time.time() - self.source_lock.stat().st_mtime > 10: break
+            if not said and not self.options.json: print("→ waiting for this checkout's run", flush=True)
+            said = True
+            time.sleep(1)
+        rows = read(self.run_dir / 'last-summary').splitlines()
+        if len(rows) < 2 or not rows[0].isdecimal(): die('the last run of this checkout left no summary')
+        code = int(rows[0])
+        if self.options.json:
+            return reporter.json_result('kit-unity', 'status', code, summary=rows[1])
+        print(rows[1])
+        return code
+
+    def execute(self, argv):
+        options = self.options
+        version_file = self.src / 'ProjectSettings' / 'ProjectVersion.txt'
+        if not version_file.is_file(): die(f'not a Unity project: {self.src} — cd into one, or set UT_SRC')
+        validate_mirror(self.src, self.primary)
+        version = re.search(r'^m_EditorVersion:\s*(\S+)', version_file.read_text(encoding="utf-8"), re.M)
+        if not version: die('ProjectVersion.txt does not name an editor version')
+        editor = platform.editor_path(version.group(1), os.environ.get('UT_UNITY'))
+        if not Path(editor).is_file(): die(f"can't find the editor: {editor}")
+        self.board(dict(pid=os.getpid(), started=self.started, args=' '.join(argv), phase='queued'), new=True)
+        write(self.primary / 'Logs' / '.kit-unity-mirror', 'kit-unity disposable mirror')
+        self.acquire_source()
+        atomic_text(self.run_dir / 'last-failed', self.scope.platform + '\n!retry-unavailable\n')
+        with contextlib.suppress(FileNotFoundError): (self.run_dir / 'last-summary').unlink()
+        outputs = [f'unity-{self.scope.platform}.log', f'results-{self.scope.platform}.xml']
+        if os.environ.get('GT_RUN_ID'):
+            outputs.append(f'performance-{self.scope.platform}.json')
+        for name in outputs:
+            with contextlib.suppress(FileNotFoundError): (self.run_dir / name).unlink()
+        check_stop()
+        self.acquire()
+        revision = git(self.src, 'rev-parse', '--short', 'HEAD').stdout.strip() or '?'
+        branch = git(self.src, 'branch', '--show-current').stdout.strip() or 'detached'
+        dirty = ' +dirty' if git(self.src, 'status', '--porcelain').stdout.strip() else ''
+        label = f'{self.scope.platform}' + (f' · {self.scope.filter}' if self.scope.filter else '')
+        print(f'kit-unity · {label} · {branch} @ {revision}{dirty}', flush=True)
+        write(self.lock / 'label', f'{label} · {branch} @ {revision}{dirty}')
+        log = self.run_dir / f'unity-{self.scope.platform}.log'
+        results = self.run_dir / f'results-{self.scope.platform}.xml'
+        write(self.lock / 'log', log)
+        self.board(dict(label=label, branch=f'{branch} @ {revision}{dirty}', phase='sync'))
+        # An already synchronized checkout needs no Git-history walk. sync_mirror still compares
+        # changed timestamps and Git-ignored inputs by content, including restored size/mtime.
+        previous = read(self.mirror / 'Logs' / 'last-tree')
+        if not self.tree or previous != self.tree or read(self.mirror / 'Logs' / 'last-src') != str(self.src):
+            dated = date_sources(self.src)
+            if dated: print(f'mtime   ✓ {dated} files dated by their last commit')
+        sync_mirror(self.src, self.mirror, self.tree)
+        for path in (log, results):
+            with contextlib.suppress(FileNotFoundError): path.unlink()
+        ordered = self.run_dir / 'ordered-names.txt' if self.scope.ordered else None
+        if ordered: write(ordered, '\n'.join(self.scope.ordered))
+        self.board(dict(phase='running'))
+        args = self.scope.arguments(self.mirror, self.run_dir, ordered)
+        launched = time.monotonic()
+        self.child = subprocess.Popen(platform.command(editor, *args), cwd=self.mirror,
+                                      stdout=sys.stderr if options.json else None)
+        self.child_identity = child_identity = identity(self.child.pid)
+        write(self.lock / 'unity', self.child.pid)
+        watchdog_args = [str(os.getpid()), str(identity(os.getpid())), str(self.child.pid), str(child_identity), str(self.lock), str(self.source_lock), self.token]
+        self.watchdog = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '--_watchdog', *watchdog_args],
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                         start_new_session=os.name != 'nt', **({'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}))
+        duration_path = self.primary / 'Logs' / 'durations'
+        expected = next((line.split()[1] for line in read(duration_path).splitlines() if line.split()[:1] == [self.scope.key()]), '')
+        if expected: write(self.lock / 'expect', expected)
+        next_progress, last_phase, next_board, timed_out = 0, '', 0, False
+        phases = log_phases(log)
+        while self.child.poll() is None:
+            check_stop()
+            took = time.monotonic() - launched
+            if options.timeout and took >= options.timeout:
+                timed_out = True
+                write(self.lock / 'timed-out', '1')
+                platform.stop_process_tree(self.child.pid, identity=self.child_identity)
+                break
+            phase = next(phases)
+            line = f'{phase} · {fmt(took)}' + (f' of ~{fmt(float(expected))}' if expected else '')
+            if phase != last_phase: write(self.lock / 'phase', phase)
+            if options.progress != 'off' and (phase != last_phase or took >= next_progress):
+                print('unity   ' + line, flush=True)
+                next_progress = took + 60
+            if phase != last_phase or took >= next_board:
+                self.board(dict(phase=line))
+                next_board = took + 5
+            last_phase = phase
+            time.sleep(0.25)
+        code = self.child.wait()
+        elapsed = time.monotonic() - launched
+        if code in (0, 2) and results.is_file() and not timed_out:
+            with self.transaction(Path(str(duration_path) + '.lock')) as handle, platform.file_lock(handle):
+                rows = [line for line in read(duration_path).splitlines() if line.split()[:1] != [self.scope.key()]]
+                atomic_text(duration_path, '\n'.join([*rows[-499:], f'{self.scope.key()} {round(elapsed, 3)}']) + '\n')
+        process_code = code
+        code, lines = summarize(results, self.scope, self.run_dir / 'last-failed', code, elapsed, branch, revision + dirty,
+                                timed_out=timed_out, timeout=options.timeout, result=RUN_RESULT if options.json else None)
+        if options.json:
+            RUN_RESULT.update(platform=self.scope.platform, unity_exit_code=process_code,
+                              timed_out=timed_out, elapsed_seconds=elapsed, results_path=str(results))
+        if code == 3 and log.exists():
+            errors = reporter.errors(log)
+            for line in (errors or log.read_text(encoding='utf-8', errors='replace').splitlines()[-30:]): print(line)
+        print('\n'.join(lines), flush=True)
+        write(self.run_dir / 'last-summary', f'{code}\n{lines[-1]}')
+        self.board(dict(exit=code, finished=int(time.time()), summary=lines[-1], details='\n'.join(lines[:-1])))
+        return code
+
+
+def log_phases(path):
+    offset, identity, tail, phase = 0, None, b'', 'running'
+    markers = (b'Executing IPrebuildSetup', b'Saving results to')
+    while True:
+        try:
+            with path.open('rb') as stream:
+                info = os.fstat(stream.fileno())
+                current = (info.st_dev, info.st_ino)
+                if current != identity or info.st_size < offset:
+                    offset, identity, tail, phase = 0, current, b'', 'running'
+                stream.seek(offset)
+                while offset < info.st_size:
+                    chunk = stream.read(min(65536, info.st_size - offset))
+                    if not chunk:
+                        break
+                    data = tail + chunk
+                    if markers[1] in data:
+                        phase = 'saving results'
+                    elif phase == 'running' and markers[0] in data:
+                        phase = 'running tests'
+                    tail = data[-(max(map(len, markers)) - 1):]
+                    offset += len(chunk)
+        except OSError:
+            pass
+        yield phase
+
+
+def atomic_text(path, content):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+    try:
+        temporary.write_text(content, encoding='utf-8')
+        os.replace(temporary, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError): temporary.unlink()
+
+
+def summarize(results, scope, failures, code, elapsed, branch='detached', revision='?', timed_out=False, timeout=0, result=None):
+    atomic_text(failures, scope.platform + '\n!retry-unavailable\n')
+    if timed_out:
+        return 5, [f'✗ timed out after {fmt(timeout)} · Unity killed']
+    try:
+        run = ET.parse(results).getroot()
+        if run.tag != 'test-run': raise ValueError('invalid root element')
+        total = int(run.attrib['total'])
+        passed = int(run.attrib['passed'])
+        failed = int(run.attrib['failed'])
+        skipped = int(run.get('skipped', 0))
+        inconclusive = int(run.get('inconclusive', 0))
+        if min(total, passed, failed, skipped, inconclusive) < 0 or passed + failed + skipped + inconclusive > total: raise ValueError('invalid test counts')
+    except (OSError, ET.ParseError, KeyError, ValueError):
+        return 3, [f'  results: {results}', '✗ run never started or results are unreadable · Unity ' + fmt(elapsed)]
+    if result is not None:
+        result['counts'] = dict(total=total, passed=passed, failed=failed, skipped=skipped, inconclusive=inconclusive)
+    cases = list(run.iter('test-case'))
+    broken = [case for case in cases if case.get('result') in ('Failed', 'Inconclusive')]
+    lines = []
+    for case in broken[:20]:
+        head, paren, args = case.get('fullname', '').partition('(')
+        name = '.'.join(head.split('.')[-2:]) + paren + args
+        reason = ' '.join((case.findtext('failure/message') or '').split())[:120]
+        lines.append('  ✗ ' + name + (' (' + reason + ')' if reason else ''))
+    if len(broken) > 20: lines.append(f'  … and {len(broken) - 20} more')
+    unmatched = [name for name, pattern in scope.pairs if not any(re.search(pattern, case.get('fullname', '')) for case in cases)]
+    if scope.ordered:
+        returned = {case.get('fullname') for case in cases}
+        unmatched.extend(name for name in scope.ordered if name not in returned)
+    if result is not None:
+        result['unmatched'] = unmatched
+    lines.extend('  ✗ matched nothing · ' + name for name in unmatched)
+    try: test_time = fmt(float(run.get('duration', 'nan')))
+    except (ValueError, OverflowError): test_time = '?'
+    suffix = (f' · ⊘ {skipped} ignored' if skipped else '') + f' · tests {test_time} · Unity {fmt(elapsed)} · {branch} @ {revision}'
+    suite_failure = any(node.get('result') in ('Failed', 'Inconclusive') for node in run.iter() if node.tag in ('test-run', 'test-suite'))
+    if suite_failure and not failed and not broken:
+        return 2, [*lines, f'✗ fixture or suite failed with {passed}/{total} passed tests' + suffix]
+    if code and not failed and not broken:
+        return 3, [*lines, f'✗ Unity exited with code {code}, no test failed out of {total}' + suffix]
+    if not total:
+        if code or failed or broken:
+            return 3, [*lines, f'✗ Unity exited with code {code} without test results' + suffix]
+        return 4, [*lines, f'✗ filter matched nothing · {scope.filter} {scope.category}']
+    actual_passed = sum(case.get('result') == 'Passed' for case in cases)
+    actual_skipped = sum(case.get('result') == 'Skipped' for case in cases)
+    actual_failed = sum(case.get('result') == 'Failed' for case in cases)
+    actual_inconclusive = sum(case.get('result') == 'Inconclusive' for case in cases)
+    if (len(cases), actual_passed, actual_skipped, actual_failed, actual_inconclusive) != (total, passed, skipped, failed, inconclusive) or passed + skipped + failed + inconclusive != total:
+        return 3, [*lines, f'✗ incomplete test results · {actual_passed} passed and {actual_skipped} skipped in XML for {total} tests' + suffix]
+    if failed or broken or code:
+        if broken and all(case.get('fullname') for case in broken):
+            atomic_text(failures, '\n'.join([scope.platform, *(case.get('fullname') for case in broken)]))
+        return 2, [*lines, f'✗ {failed or len(broken)} failed out of {total}' + suffix]
+    if unmatched:
+        return 4, [*lines, f'✗ {passed}/{total}' + suffix + f' · {len(unmatched)} of the names matched nothing']
+    atomic_text(failures, scope.platform + '\n')
+    return 0, [*lines, f'✓ {passed}/{total}' + suffix]
+
+
+def watchdog(argv):
+    owner, owner_identity, child, child_identity, lock, source_lock, token = argv
+    while True:
+        try:
+            if identity(int(owner)) != owner_identity:
+                if identity(int(child)) == child_identity: platform.stop_process_tree(int(child), identity=child_identity)
+                for path in (Path(lock), Path(source_lock)):
+                    try:
+                        if json.loads(read(path / 'owner.json')).get('token') == token: remove(path)
+                    except (OSError, ValueError): pass
+                return 0
+            if identity(int(child)) != child_identity: return 0
+        except OSError:
+            pass
+        time.sleep(1)
+
+
+def main(argv, options=None):
+    if argv[:1] == ['--_watchdog']: return watchdog(argv[1:])
+    if kit_help.show("kit-unity", argv, __doc__):
+        return 0
+    options = options or Options(argv)
+    try:
+        run = Run(options)
+    except StopRequested:
+        print('✗ killed before acquiring a mirror', flush=True)
+        return 143
+    try:
+        if options.command in ('status', 'kill', 'pool'):
+            if options.has_scope(): die(f"{options.command} doesn't take a scope")
+            if options.command == 'status': return run.wait_run() if options.until_done else run.status()
+            if options.json:
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    code = run.kill() if options.command == 'kill' else (run.make_pool() or 0)
+                return reporter.json_result('kit-unity', options.command, code, messages=output.getvalue().splitlines(), **run.command_details)
+            if options.command == 'kill': return run.kill()
+            run.make_pool()
+            return 0
+        if options.command in ('report', 'log'):
+            if options.namespaces or options.categories or options.assemblies or options.names_file or options.all:
+                die(f'{options.command} takes a platform and names (report) or --errors (log), no other scope')
+            prefix, extension = ('results', 'xml') if options.command == 'report' else ('unity', 'log')
+            files = list(run.run_dir.glob(prefix + '-*.' + extension))
+            selected = options.platform or (max(files, key=lambda path: path.stat().st_mtime).name[len(prefix) + 1:-(len(extension) + 1)] if files else 'EditMode')
+            path = run.run_dir / f'{prefix}-{selected}.{extension}'
+            if not path.is_file():
+                if options.json:
+                    return reporter.json_result('kit-unity', options.command, 1, status='no_record', path=str(path))
+                die(f'no {selected} {options.command} of this checkout yet')
+            if options.command == 'report': return reporter.main(['failures', str(path), *options.names], as_json=options.json)
+            if options.names: die('log takes no names: kit-unity report NAME for a test failure')
+            if not options.errors:
+                if options.json: return reporter.json_result('kit-unity', 'log', 0, path=str(path))
+                print(path)
+                return 0
+            errors = reporter.errors(path)
+            if options.json:
+                return reporter.json_result('kit-unity', 'log', 2 if errors else 0, path=str(path), errors=errors)
+            for line in errors: print(line)
+            print(('✗ compile errors' if errors else '✓ no compile error') + f' · {path}')
+            return 2 if errors else 0
+        if options.command == 'failed' and options.has_scope(): die("--failed doesn't mix with a scope — just kit-unity --failed")
+        run.scope = Scope(options, run.run_dir)
+        if not options.all and options.command != 'failed' and not run.scope.filter and not options.categories:
+            die(f'no scope — that is the full {run.scope.platform} run; pass --all to mean it')
+        if options.command == 'failed' and not run.scope.filter:
+            RUN_RESULT['reason'] = 'no_recorded_failures'
+            if options.dry_run and options.json:
+                return reporter.json_result('kit-unity', 'dry-run', 0, arguments=[], ordered_names=[], reason='no_recorded_failures')
+            print('✓ last run was clean')
+            return 0
+        if options.dry_run:
+            ordered = run.run_dir / 'ordered-names.txt' if run.scope.ordered else None
+            if options.json:
+                arguments = run.scope.arguments(run.mirror, run.run_dir, ordered)
+                return reporter.json_result('kit-unity', 'dry-run', 0, arguments=arguments, ordered_names=run.scope.ordered)
+            if run.scope.ordered:
+                handle = tempfile.NamedTemporaryFile(mode='w', prefix='kit-unity-list-', delete=False, encoding='utf-8')
+                with handle: handle.write('\n'.join(run.scope.ordered) + '\n')
+                ordered = Path(handle.name)
+            arguments = run.scope.arguments(run.mirror, run.run_dir, ordered)
+            print('\n'.join(arguments))
+            return 0
+        def interrupt(signum, frame):
+            raise KeyboardInterrupt
+        signal.signal(signal.SIGTERM, interrupt)
+        check_stop()
+        return run.execute(argv)
+    except StopRequested:
+        owns_source = run.source_lock in run.held
+        run.close()
+        summary = '✗ killed · editor stopped and owned locks released'
+        if owns_source:
+            write(run.run_dir / 'last-summary', '143\n' + summary)
+        run.board(dict(exit=143, finished=int(time.time()), summary=summary))
+        if options.json and (options.command in ('status', 'kill', 'pool') or options.dry_run):
+            return reporter.json_result('kit-unity', 'dry-run' if options.dry_run else options.command, 143, summary=summary)
+        print(summary, flush=True)
+        return 143
+    finally:
+        run.close()
+
+
+RUN_RESULT = {'counts': None}
+
+
+def output_options(argv):
+    # Skip values so a literal named --json is not treated as an output flag.
+    flags, command, skip = set(), '', False
+    for arg in argv:
+        if skip:
+            skip = False
+            continue
+        key, equals, _ = arg.partition('=')
+        if key in ('-n', '--namespace', '-a', '--assembly', '-c', '--category', '--exact', '--names', '--timeout', '--max-editors', 'pool'):
+            skip = not equals
+        if arg in ('status', 'kill', 'pool', 'report', 'log', '--failed') and not command:
+            command = 'failed' if arg == '--failed' else arg
+        flags.add(arg)
+    return flags, command
+
+
+if __name__ == '__main__':
+    if hasattr(sys.stdout, 'reconfigure'): sys.stdout.reconfigure(encoding='utf-8')
+    args = sys.argv[1:]
+    flags, action = output_options(args)
+    as_json = '--json' in flags and not kit_help.requested(args)
+    json_run = as_json and action in ('', 'failed') and '--dry-run' not in flags
+    try:
+        parsed = None if kit_help.requested(args) or args[:1] == ['--_watchdog'] else Options(args)
+        if parsed is not None:
+            as_json = parsed.json
+            action = parsed.command
+            json_run = as_json and action in ('', 'failed') and not parsed.dry_run
+        if json_run:
+            with contextlib.redirect_stdout(sys.stderr):
+                code = main(args, parsed)
+        else:
+            code = main(args, parsed)
+    except (ValueError, OSError) as error:
+        print('✗ ' + str(error), file=sys.stderr if as_json else sys.stdout)
+        RUN_RESULT['error'] = str(error)
+        code = 1
+        if as_json and not json_run:
+            reporter.json_result('kit-unity', action or 'dry-run', code, error=str(error))
+    except KeyboardInterrupt:
+        print('✗ interrupted · editor stopped', file=sys.stderr if as_json else sys.stdout)
+        code = 130
+        if as_json and not json_run:
+            reporter.json_result('kit-unity', action or 'dry-run', code, error='interrupted')
+    if json_run:
+        print(json.dumps(dict(schema_version=1, tool='kit-unity', action='run', exit_code=code, **RUN_RESULT)))
+    sys.exit(code)

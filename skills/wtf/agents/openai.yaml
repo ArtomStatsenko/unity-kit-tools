@@ -1,0 +1,5 @@
+interface:
+  display_name: "WTF"
+  short_description: "Explain what I send, or your last message, in Russian"
+policy:
+  allow_implicit_invocation: false

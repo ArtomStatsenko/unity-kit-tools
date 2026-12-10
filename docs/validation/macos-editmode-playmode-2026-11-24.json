@@ -1,0 +1,170 @@
+{
+  "schema_version": 1,
+  "status": "passed",
+  "platform": {
+    "system": "Darwin",
+    "release": "27.2.0",
+    "machine": "arm64"
+  },
+  "python": "3.15.2",
+  "required_editor_version": "6000.3.21f1",
+  "test_framework": "1.6.0",
+  "phases": [
+    {
+      "name": "fixture_git_1",
+      "status": "passed",
+      "exit_code": 0,
+      "wall_sec": 0.012
+    },
+    {
+      "name": "fixture_git_2",
+      "status": "passed",
+      "exit_code": 0,
+      "wall_sec": 0.011
+    },
+    {
+      "name": "fixture_git_3",
+      "status": "passed",
+      "exit_code": 0,
+      "wall_sec": 0.02
+    },
+    {
+      "name": "editor_version",
+      "status": "passed",
+      "exit_code": 0,
+      "wall_sec": 0.04
+    },
+    {
+      "name": "direct_pass",
+      "status": "passed",
+      "exit_code": 0,
+      "wall_sec": 6.023,
+      "xml": {
+        "total": 1,
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0,
+        "test_sec": 0.0175548
+      }
+    },
+    {
+      "name": "direct_expected_failure",
+      "status": "passed",
+      "exit_code": 2,
+      "wall_sec": 3.544,
+      "xml": {
+        "total": 1,
+        "passed": 0,
+        "failed": 1,
+        "skipped": 0,
+        "test_sec": 0.0210615
+      }
+    },
+    {
+      "name": "playmode_pass",
+      "status": "passed",
+      "exit_code": 0,
+      "wall_sec": 5.313,
+      "xml": {
+        "total": 1,
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0,
+        "test_sec": 0.0167663
+      }
+    },
+    {
+      "name": "playmode_expected_failure",
+      "status": "passed",
+      "exit_code": 2,
+      "wall_sec": 4.545,
+      "xml": {
+        "total": 1,
+        "passed": 0,
+        "failed": 1,
+        "skipped": 0,
+        "test_sec": 0.0195164
+      }
+    },
+    {
+      "name": "dotnet_sdk",
+      "status": "passed",
+      "exit_code": 0,
+      "wall_sec": 0.008
+    },
+    {
+      "name": "mixed_learning",
+      "status": "passed",
+      "exit_code": 0,
+      "wall_sec": 7.948,
+      "counts": {
+        "total": 1,
+        "passed_net": 0,
+        "passed_unity": 1,
+        "failed": 0,
+        "skipped": 0,
+        "cached": 0,
+        "provisional": 0
+      },
+      "journal": {
+        "schema_version": 2,
+        "code": 0,
+        "cached": 0,
+        "flaky": 0,
+        "total_sec": 7.405,
+        "plan_sec": 0.064,
+        "net_sec": 5.792,
+        "unity_sec": 4.043,
+        "unity_runs": [
+          {
+            "sec": 4.043,
+            "sync_sec": 0.021,
+            "unity_sec": 3.83,
+            "tests_sec": 0.016
+          }
+        ]
+      },
+      "xml": {
+        "total": 1,
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0,
+        "test_sec": 0.0163141
+      }
+    },
+    {
+      "name": "mixed_learned_net",
+      "status": "passed",
+      "exit_code": 0,
+      "wall_sec": 0.454,
+      "counts": {
+        "total": 1,
+        "passed_net": 1,
+        "passed_unity": 0,
+        "failed": 0,
+        "skipped": 0,
+        "cached": 0,
+        "provisional": 0
+      },
+      "journal": {
+        "schema_version": 2,
+        "code": 0,
+        "cached": 0,
+        "flaky": 0,
+        "total_sec": 0.307,
+        "plan_sec": 0.056,
+        "net_sec": 0.248,
+        "unity_sec": 0,
+        "unity_runs": []
+      }
+    }
+  ],
+  "blocked": [],
+  "errors": [],
+  "artifacts_retained": false,
+  "tools_version": "0.1.0",
+  "editor_version": "6000.3.21f1",
+  "dotnet_sdk_versions": [
+    "8.0.134"
+  ]
+}

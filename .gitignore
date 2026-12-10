@@ -1,0 +1,8 @@
+__pycache__/
+.DS_Store
+.nodeterm/
+.github-writing/
+.venv/
+build/
+dist/
+*.egg-info/

@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Bring the <Compile> lists of Unity's csproj files in line with the .cs files on disk, without Unity.
+
+  kit-csproj                  every csproj in the repo root
+  kit-csproj NAME ...         only these assemblies (exact names or unique dotted suffixes)
+  kit-csproj --dry-run [--json] [NAME ...]  report changes without writing
+
+A .cs belongs to the nearest .asmdef above it (Assets/ and Packages/, tracked or new, Unity's
+hidden `~` and `.` folders skipped). Adds the missing files, drops the deleted and moved ones.
+References, new assemblies and the .sln still need Unity: an asmdef without a csproj is reported.
+"""
+import codecs
+import json
+import os
+import re
+import subprocess
+import sys
+from xml.sax.saxutils import escape, unescape
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import kit_help
+import kit_platform as platform
+
+COMPILE = re.compile(r'^[ \t]*<Compile Include="([^"]+)" />\r?\n', re.M)
+
+
+def die(message):
+    sys.exit("✗ " + message)
+
+
+def owned_files(root):
+    paths = []
+    def raise_error(error):
+        raise error
+
+    for source in ("Assets", "Packages"):
+        folder = os.path.join(root, source)
+        if not os.path.exists(folder):
+            continue
+        for directory, dirs, files in os.walk(folder, onerror=raise_error):
+            dirs[:] = [name for name in dirs if not name.startswith(".") and not name.endswith("~")]
+            for name in files:
+                path = os.path.join(directory, name)
+                if name.endswith((".cs", ".asmdef", ".asmref")) and os.path.isfile(path):
+                    paths.append(os.path.relpath(path, root).replace(os.sep, "/"))
+    names, guids, assemblies = {}, {}, set()
+    owners = {}
+    for path in paths:
+        if path.endswith((".asmdef", ".asmref")):
+            folder = os.path.dirname(path)
+            if folder in owners:
+                die(f"ambiguous assembly ownership: {owners[folder]} and {path}")
+            owners[folder] = path
+        if path.endswith(".asmdef"):
+            with open(os.path.join(root, path), encoding="utf-8-sig") as file:
+                name = json.load(file)["name"]
+            if not isinstance(name, str) or not name or any(part in name for part in ("/", "\\", "\0")):
+                die(f"invalid assembly name in {path}")
+            if name in assemblies:
+                die(f"duplicate assembly name: {name}")
+            assemblies.add(name)
+            names[os.path.dirname(path)] = name
+            meta = os.path.join(root, path + ".meta")
+            if os.path.isfile(meta):
+                with open(meta, encoding="utf-8-sig") as file:
+                    match = re.search(r"^guid: (\w+)", file.read(), re.M)
+                if match:
+                    if match[1] in guids:
+                        die(f"duplicate assembly GUID in {path} and assembly {guids[match[1]]}")
+                    guids[match.group(1)] = name
+    for path in paths:
+        if path.endswith(".asmref"):
+            with open(os.path.join(root, path), encoding="utf-8-sig") as file:
+                reference = json.load(file)["reference"]
+            name = guids.get(reference[5:]) if reference.startswith("GUID:") else reference
+            # An unresolved .asmref owns its subtree; do not assign its scripts to an outer assembly.
+            names[os.path.dirname(path)] = name if name in assemblies else None
+    owned = {name: set() for name in assemblies}
+    for path in paths:
+        if not path.endswith(".cs"):
+            continue
+        folder = os.path.dirname(path)
+        while folder and folder not in names:
+            folder = os.path.dirname(folder)
+        if folder in names and names[folder] is not None:  # shortcut: files outside any asmdef (Assembly-CSharp) are left alone
+            owned[names[folder]].add(path)
+    return owned
+
+
+def sync(csproj, wanted, dry_run=False, details=False):
+    target, original, raw = platform.read_for_update(csproj)
+    encoding = "utf-8-sig" if raw.startswith(codecs.BOM_UTF8) else "utf-8"
+    text = raw.decode(encoding)
+    path = lambda m: unescape(m.group(1), {"&quot;": '"', "&apos;": "'"}).replace("\\", "/")  # Unity writes A&B.cs as A&amp;B.cs
+    # Unity can also generate entries in Library/PackageCache or outside the checkout.
+    listed = {p for m in COMPILE.finditer(text) if (p := path(m)).startswith(("Assets/", "Packages/"))
+              and p.endswith(".cs")}
+    added, removed = sorted(wanted - listed), sorted(listed - wanted)
+    if not added and not removed:
+        return ([], [], None) if details else (0, 0)
+    first = COMPILE.search(text)
+    if not first:
+        return (added, removed, "no <Compile> line to insert next to") if details else None
+    if dry_run:
+        return (added, removed, None) if details else (len(added), len(removed))
+    newline = "\r\n" if first.group(0).endswith("\r\n") else "\n"
+    indent = first.group(0)[: len(first.group(0)) - len(first.group(0).lstrip())]
+    attr = lambda value: escape(value, {'"': "&quot;"})
+    added_lines = "".join(f'{indent}<Compile Include="{attr(p)}" />{newline}' for p in added)
+    text = text[: first.start()] + added_lines + text[first.start() :]
+    removed_paths = set(removed)
+    text = COMPILE.sub(lambda m: "" if path(m) in removed_paths else m.group(0), text)
+    platform.write_checked(target, original, text.encode(encoding))
+    return (added, removed, None) if details else (len(added), len(removed))
+
+
+def main(args):
+    if kit_help.show("kit-csproj", args, __doc__):
+        return 0
+    dry_run = as_json = False
+    while args and args[0] in ("--dry-run", "--json"):
+        flag, args = args[0], args[1:]
+        dry_run |= flag == "--dry-run"
+        as_json |= flag == "--json"
+    if as_json and not dry_run:
+        die("--json requires --dry-run")
+    root = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
+    if not root:
+        die("not inside a git repository")
+    owned = owned_files(root)
+    names = sorted(owned)
+    if args:
+        names = []
+        for arg in args:
+            matches = [arg] if arg in owned else sorted(name for name in owned if name.endswith("." + arg))
+            if not matches:
+                die(f"no asmdef named {arg}")
+            if len(matches) > 1:
+                die(f"ambiguous assembly {arg}: {', '.join(matches)}; use its full name")
+            names.append(matches[0])
+    elif not any(f.endswith(".csproj") for f in os.listdir(root)):
+        die(f"no csproj in {root} (a worktree has none; run in the checkout Unity opened)")
+
+    changed, skipped, projects = 0, [], []
+    for name in names:
+        csproj = os.path.join(root, name + ".csproj")
+        if not os.path.exists(csproj):
+            skipped.append(f"  {name}: no csproj, needs Unity")
+            projects.append({"name": name, "added": [], "removed": [], "skipped": "no csproj, needs Unity"})
+            continue
+        added, removed, reason = sync(csproj, owned[name], dry_run, details=True)
+        projects.append({"name": name, "added": added, "removed": removed, "skipped": reason})
+        if reason:
+            skipped.append(f"  {name}: {reason}")
+        elif added or removed:
+            changed += 1
+            if not as_json:
+                print(f"  {name}  +{len(added)} −{len(removed)}")
+    if as_json:
+        print(json.dumps({"schema_version": 1, "tool": "kit-csproj", "action": "preview", "exit_code": int(bool(skipped)), "projects": projects}, ensure_ascii=True))
+    else:
+        for line in skipped:
+            print(line)
+        print(f"{'!' if skipped else '✓'} {changed} csproj {'would be updated' if dry_run else 'updated'}, {len(names) - changed - len(skipped)} up to date"
+              + (f", {len(skipped)} skipped" if skipped else ""))
+    return 1 if skipped else 0
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    flags = []
+    for arg in args:
+        if arg not in ("--dry-run", "--json"): break
+        flags.append(arg)
+    if "--json" in flags and "--dry-run" in flags:
+        try:
+            code = main(args) or 0
+        except (SystemExit, OSError, UnicodeError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            message = str(error).removeprefix("✗ ")
+            print(json.dumps({"schema_version": 1, "tool": "kit-csproj", "action": "preview", "exit_code": 1, "error": message}, ensure_ascii=True))
+            code = 1
+        sys.exit(code)
+    try:
+        sys.exit(main(args))
+    except OSError as error:
+        sys.exit("✗ " + str(error))

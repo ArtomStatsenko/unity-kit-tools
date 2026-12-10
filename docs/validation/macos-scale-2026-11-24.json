@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "status": "passed",
+  "platform": "macOS",
+  "editor_version": "6000.3.21f1",
+  "test_framework": "1.6.0",
+  "fixture": {
+    "assemblies": 1,
+    "fixtures": 10,
+    "cases": 1000,
+    "source": "synthetic NUnit tests; generated in a temporary project",
+    "recipe": [
+      "Call Smoke.prepare from scripts/real-unity-smoke.py in a fresh temporary directory.",
+      "Replace Assets/Tests/CalculatorTests.cs with 10 classes Acme.Example.Scale00 through Scale09, each with 100 methods Case000 through Case099.",
+      "Mark every method [Test] and assert Calculator.Add(2, 3) equals 5.",
+      "Run the listed commands in order; after EditMode copy the mirror Packages/packages-lock.json to the project; remove Library/kit-test/results/Example.Tests.tsv before each kit-test run."
+    ]
+  },
+  "phases": [
+    {
+      "name": "fixture_git_1",
+      "status": "passed",
+      "exit_code": 0,
+      "wall_sec": 0.016
+    },
+    {
+      "name": "fixture_git_2",
+      "status": "passed",
+      "exit_code": 0,
+      "wall_sec": 0.014
+    },
+    {
+      "name": "fixture_git_3",
+      "status": "passed",
+      "exit_code": 0,
+      "wall_sec": 0.025
+    },
+    {
+      "name": "editmode",
+      "status": "passed",
+      "exit_code": 0,
+      "wall_sec": 8.087,
+      "command": "kit-unity EditMode --all --timeout 600",
+      "xml_counts": {
+        "total": 1000,
+        "passed": 1000,
+        "failed": 0,
+        "skipped": 0
+      }
+    },
+    {
+      "name": "learning",
+      "status": "passed",
+      "exit_code": 0,
+      "wall_sec": 7.914,
+      "command": "kit-test --all --no-cache --timeout 600",
+      "counts": {
+        "total": 1000,
+        "passed_net": 0,
+        "passed_unity": 1000,
+        "failed": 0,
+        "skipped": 0,
+        "cached": 0,
+        "provisional": 0
+      },
+      "net_pass_records": 1000,
+      "xml_counts": {
+        "total": 1000,
+        "passed": 1000,
+        "failed": 0,
+        "skipped": 0
+      },
+      "journal": {
+        "schema_version": 2,
+        "code": 0,
+        "cached": 0,
+        "flaky": 0,
+        "total_sec": 7.759,
+        "plan_sec": 0.057,
+        "net_sec": 6.067,
+        "unity_sec": 4.294,
+        "unity_runs": [
+          {
+            "sec": 4.294,
+            "sync_sec": 0.02,
+            "unity_sec": 4.06,
+            "tests_sec": 0.173
+          }
+        ]
+      }
+    },
+    {
+      "name": "learned_net",
+      "status": "passed",
+      "exit_code": 0,
+      "wall_sec": 0.559,
+      "command": "kit-test --all --no-cache --timeout 600",
+      "counts": {
+        "total": 1000,
+        "passed_net": 1000,
+        "passed_unity": 0,
+        "failed": 0,
+        "skipped": 0,
+        "cached": 0,
+        "provisional": 0
+      },
+      "net_pass_records": 1000,
+      "journal": {
+        "schema_version": 2,
+        "code": 0,
+        "cached": 0,
+        "flaky": 0,
+        "total_sec": 0.409,
+        "plan_sec": 0.06,
+        "net_sec": 0.338,
+        "unity_sec": 0,
+        "unity_runs": []
+      }
+    }
+  ],
+  "errors": [],
+  "artifacts_retained": false,
+  "tool_install": "workspace .venv editable installation",
+  "verification": "Unity XML totals and 1000 passing test-case elements; fresh .NET TSV pass records; runner summary, journal, and exit codes."
+}

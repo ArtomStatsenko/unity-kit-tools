@@ -1,0 +1,37 @@
+name: Bug report
+description: Report a reproducible problem with a kit command or hook.
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Repository commit
+      description: Output of git rev-parse --short HEAD in your omnikit-tools clone.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS and architecture, Python, Unity and .NET versions; include the command execution mode and relevant project layout.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include the exact command, relevant environment overrides, and a minimal example when possible.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+      description: Include the exit code and final verdict. Distinguish a self-check from a real Unity run.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant output
+      description: Remove credentials, private project content, and personal paths before posting.
+      render: text
