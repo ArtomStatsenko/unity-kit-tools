@@ -1200,9 +1200,9 @@ with (
     sync = "sync   ✓ 1 file · 0s\n".encode()
     code, _, _, out = run_main(["--all"], {"Old": None}, ["Old"], unity=fake_unity(xml, output=sync))
 expect("interactive results keep sync and verdict on the Unity row",
-       (code, out.count("✓ Unity group 1  1 passed · 1 file copied"), "Sync mirror" in out), (0, 1, False))
+       (code, out.count("Unity group 1  · \033[36m1 passed · 1 file copied\033[0m"), "Sync mirror" in out), (0, 1, False))
 expect("interactive results keep the .NET counts on the .NET row",
-       (out.count("✓ .NET           1/1 asm done · 1/1 passed"), "Run .NET tests" in out), (1, False))
+       (out.count(".NET           · \033[36m1/1 asm done · 1/1 passed\033[0m"), "Run .NET tests" in out), (1, False))
 
 # A fixture whose OneTimeTearDown threw after its test passed: UTF ends 0, no failed test-case — the run is red all the same,
 # and so is the next from the cache.
@@ -1888,16 +1888,16 @@ expect("periodic progress counts a single Unity run with a group suffix",
 active = {"net": {"done": 90, "total": 91}, "unity": {"1.1": {"what": "2 asm"},
           "1.2a": {"what": "48 tests by name"}, "1.3": {"what": "Fixtures matched by pattern"}}}
 expect("terminal progress shows a row for .NET and each active Unity group", graph.live_progress(active).splitlines(),
-       [".NET           90/91 asm done", "Unity group 1  2 asm",
-        "Unity group 2 part 1 48 tests by name", "Unity group 3  Fixtures matched by pattern"])
+       [".NET           · 90/91 asm done", "Unity group 1  · 2 asm",
+        "Unity group 2 part 1 · 48 tests by name", "Unity group 3  · Fixtures matched by pattern"])
 expect("terminal progress labels an ungrouped Unity run", graph.live_progress({"unity": {"1": {"what": "All EditMode tests"}}}),
-       "Unity group 1  All EditMode tests")
+       "Unity group 1  · All EditMode tests")
 complete = active | {"net": {"done": 91, "total": 91}}
 expect("terminal progress marks .NET done while Unity is active", graph.live_progress(complete).splitlines()[:2],
-       ["✓ .NET           91/91 asm done", "Unity group 1  2 asm"])
+       ["✓ .NET           · 91/91 asm done", "Unity group 1  · 2 asm"])
 expect("terminal progress stops animating when .NET finishes with blocked assemblies",
        graph.live_progress(active | {"net_finished": True}).splitlines()[0],
-       "! .NET           90/91 asm done · 1 blocked")
+       "! .NET           · 90/91 asm done · 1 blocked")
 expect("progress: nothing yet", graph.progress({}), "starting")
 
 # details for the board, as kit-unity writes them: a failed test's class and method with the first line of its message,

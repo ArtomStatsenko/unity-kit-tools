@@ -105,14 +105,15 @@ output = io.StringIO()
 live = LiveProgress(output)
 for seconds, spinner in ((2, "⠋"), (2.15, "⠙")):
     offset = output.tell()
-    live.update("✓ .NET 71/71 asm done\nUnity group 1", seconds, show_time=False)
+    live.update("✓ .NET · 71/71 asm done\nUnity group 1", seconds, show_time=False)
     frame = output.getvalue()[offset:]
     assert f"\033[36m{spinner}\033[0m Unity group 1" in frame
     assert (".NET" in frame) == (seconds == 2)
+assert "\033[32m✓\033[0m .NET · \033[36m71/71 asm done\033[0m" in output.getvalue()
 offset = output.tell()
-live.update("✓ .NET 71/71 asm done\n✗ Unity group 1  1 failed", 2.3, show_time=False)
-assert output.getvalue()[offset:] == "\r\033[K\033[31m✗\033[0m Unity group 1  1 failed"
+live.update("✓ .NET · 71/71 asm done\n✗ Unity group 1 · 1 failed", 2.3, show_time=False)
+assert output.getvalue()[offset:] == "\r\033[K\033[31m✗\033[0m Unity group 1 · \033[31m1 failed\033[0m"
 offset = output.tell()
-live.update("✓ .NET 71/71 asm done\n✗ Unity group 1  1 failed", 2.5, show_time=False)
+live.update("✓ .NET · 71/71 asm done\n✗ Unity group 1 · 1 failed", 2.5, show_time=False)
 assert output.tell() == offset
 print("✓ menu, terminal progress and JSON Lines diagnostics")

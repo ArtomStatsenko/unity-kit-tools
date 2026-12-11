@@ -28,6 +28,13 @@ def phase_line(label, outcome, marker="✓", *, color=None):
     return f"{marker} {label} · {outcome}"
 
 
+def highlight_progress_result(marker, text):
+    label, separator, outcome = text.partition(" · ")
+    if separator:
+        return phase_line(label, outcome, marker, color=True)
+    return styled(marker, STATUS_COLORS[marker]) + f" {text}"
+
+
 def total_line(seconds):
     seconds = round(seconds)
     duration = f"{seconds // 60}m{seconds % 60:02d}s" if seconds >= 60 else f"{seconds}s"
@@ -136,9 +143,10 @@ class LiveProgress:
             lines = []
             for row in rows:
                 marker, _, label = row.partition(" ")
-                if marker not in STATUS_COLORS:
-                    marker, label = frame, row
-                lines.append(styled(marker, STATUS_COLORS.get(marker, "36")) + f" {label}"[:max(0, width - 2)])
+                if marker in STATUS_COLORS:
+                    lines.append(highlight_progress_result(marker, label[:max(0, width - 3)]))
+                else:
+                    lines.append(styled(frame, "36") + f" {row}"[:max(0, width - 2)])
             redraw = self._redraw(lines)
             if redraw:
                 self.stream.write(redraw)

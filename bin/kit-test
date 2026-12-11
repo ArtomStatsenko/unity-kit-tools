@@ -148,7 +148,9 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import kit_platform as platform
 import kit_help
-from kit_progress import phase_line, result_lines, total_line, JsonProgress, LiveProgress, styled, supports_live_output
+from kit_progress import (
+    JsonProgress, LiveProgress, highlight_progress_result, phase_line, result_lines, styled, supports_live_output, total_line,
+)
 fcntl = platform
 loader = importlib.machinery.SourceFileLoader("kit_asm", os.path.join(HERE, "kit-asm"))
 prune = importlib.util.module_from_spec(importlib.util.spec_from_loader("kit_asm", loader))
@@ -511,7 +513,8 @@ def verdict(text):
             TICKING[1].join()
         for row in live_progress(RUN | {"net": NET}).splitlines():
             if row.startswith(("✓ ", "✗ ", "! ")):
-                say(row)
+                marker, _, outcome = row.partition(" ")
+                say(highlight_progress_result(marker, outcome))
     print(*result_lines("Test result", text, color=bool(LIVE)), sep="\n")
 
 
@@ -1372,14 +1375,14 @@ def live_progress(run):
     rows = []
     if net.get("total"):
         done, total = net["done"], net["total"]
-        row = f"{'.NET':<14} {done}/{total} asm done"
+        row = f"{'.NET':<14} · {done}/{total} asm done"
         if done == total:
             row = "✓ " + row
         elif run.get("net_finished"):
             row = f"! {row} · {total - done} blocked"
         if result := run.get("net_result"):
             marker, summary = result
-            row = f"{marker} {'.NET':<14} {summary}"
+            row = f"{marker} {'.NET':<14} · {summary}"
         rows.append(row)
     unity_rows = run.get("unity_done", {}) | run.get("unity", {})
     for label, unity in sorted(unity_rows.items()):
@@ -1392,7 +1395,7 @@ def live_progress(run):
         marker, summary = unity.get("result") or ("", unity.get("what") or "In progress")
         if unity.get("sync"):
             summary += f" · {unity['sync']}"
-        row = f"{name:<14} {summary}"
+        row = f"{name:<14} · {summary}"
         rows.append(f"{marker} {row}" if marker else row)
     return "\n".join(rows) or "Starting test run"
 
