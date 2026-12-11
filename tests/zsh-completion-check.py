@@ -65,6 +65,7 @@ with tempfile.TemporaryDirectory() as tmp:
             "kit-unity status --wa": "kit-unity status --wait",
             "kit-unity pool 3 --max-editors 4": "kit-unity pool 3 --max-editors 4",
             "kit-test aff": "kit-test affected",
+            "kit-test affected --tra": "kit-test affected --transitive",
             "kit-test affected --base ex": "kit-test affected --base example-branch",
             "kit-test ignore --rem": "kit-test ignore --remove",
             "kit-csproj --dry-run --j": "kit-csproj --dry-run --json" if "--json" in ROOTS["kit-csproj"] else "kit-csproj --dry-run --j",

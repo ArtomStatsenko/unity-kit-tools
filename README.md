@@ -70,7 +70,7 @@ kit-asm check
 kit-csproj
 ```
 
-`kit-test --plan` reports the planned route without running tests, but needs an existing compiler/template setup. A normal `kit-test` run covers the branch's affected test assemblies. Use `kit-test affected` for the assembly scope of `kit-asm check` plus dependent test assemblies, or `kit-test --all` for the full known EditMode scope. `kit-asm fix`, `kit-csproj`, and `kit-sub` edit files, so review their diffs.
+`kit-test --plan` reports the planned route without running tests, but needs an existing compiler/template setup. A normal `kit-test` run covers the branch's affected test assemblies. Use `kit-test affected` for changed test assemblies and direct dependents, `kit-test affected --transitive` to include indirect dependents, or `kit-test --all` for the full known EditMode scope. `kit-asm fix`, `kit-csproj`, and `kit-sub` edit files, so review their diffs.
 
 ## Exclude selected tests
 

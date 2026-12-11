@@ -34,11 +34,12 @@ ROOTS = {
 
 SELECT TESTS
   kit-test                 Tests affected by this branch
-  affected                 Only tests in changed assemblies and their dependents
+  affected                 Only changed test assemblies and direct dependents
+  affected --transitive    Include indirect dependents as well
   --all                    All known EditMode tests (Integration excluded)
   NAME …                   Test / fixture name regexes, ORed
   -n, --namespace NS       Namespace and children; comma-separated
-  --base REF               Branch comparison base (or KIT_BASE)
+  --base REF               Branch base (or KIT_BASE, then branch.<name>.kitBase)
   --failed                 Rerun recorded failures
 
 CHOOSE EXECUTION
@@ -133,7 +134,7 @@ OPTIONS
   --apply                  refs/usings: edit, compile, restore if verification fails
   --only VALUE,…           refs/usings/engine/core: narrow the analysis
   --list                   usings: one path:line per unnecessary using
-  --base REF               Branch commands: comparison base (or KIT_BASE)
+  --base REF               Branch base (or KIT_BASE, then branch.<name>.kitBase)
   ASM                      Exact assembly name or unique dotted suffix
 
 BEFORE YOU RUN
@@ -241,9 +242,11 @@ TOPICS = {
                      'Cannot mix with a platform, names, namespaces, assemblies, categories or --names.\nDirect kit-unity does not read .kit-test-ignore.\nExit codes are the same as a normal kit-unity test run.'),
     },
     'kit-test': {
-        'affected': ('[--base REF] [--plan] [--no-cache] [--net | --unity] [--json]',
-                     'Run EditMode tests in changed assemblies and their dependents.',
+        'affected': ('[--transitive] [--base REF] [--plan] [--no-cache] [--net | --unity] [--json]',
+                     'Run EditMode tests in changed assemblies and their direct dependents.',
                      'Uses the same Git base and changed assembly detection as kit-asm check. Asset changes do not widen selection.\n'
+                     'Base priority is --base REF, then KIT_BASE, then branch.<name>.kitBase in Git config.\n'
+                     '--transitive also selects test assemblies that depend on a changed assembly indirectly.\n'
                      '--plan previews the selection and routing. --no-cache bypasses saved test verdicts.\n'
                      'Cannot combine with --all, --failed, --report, names or namespaces.'),
         'ignore': ('[NAME …] [-r TEXT | --remove | --set-reason TEXT] [--json]',
@@ -257,7 +260,7 @@ TOPICS = {
                      'NAME filters the saved report. --json outputs structured results. No tests run.\nReads previous results without applying a newly edited .kit-test-ignore.'),
         '--failed': ('[--net] [--plan]', 'Rerun recorded test/fixture failures in this checkout.',
                      '--net   .NET only, without Unity fallback.\n--plan  Preview routing; run nothing.\nThe project ignore list applies. Cannot combine with --unity.\nExit 4 when no recorded tests remain; non-test failures can still fail the run.'),
-        '--code-only': ('[options]', 'Alias for kit-test affected.', 'See kit-test affected --help.'),
+        '--code-only': ('[options]', 'Alias for kit-test affected --transitive.', 'See kit-test affected --help.'),
         '--plan': ('[--code-only | --all | NAME … | -n NS | --failed] [--net | --unity] [--json]',
                    'Preview cache, .NET and Unity routing without executing tests.',
                    'Use kit-test affected --plan to preview the code-affected scope.\nRequires an existing compiler/template setup. Keeps previous results.\n--json outputs the plan as JSON.\n--unity does not combine with named selection, --failed or --net.\nOnly assemblies with excluded tests bypass result caching and routing learning.'),

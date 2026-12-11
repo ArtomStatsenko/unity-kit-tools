@@ -83,6 +83,7 @@ case $tool in
       options=("${json[@]}")
       if [[ $action == affected ]]; then
         options+=("$base" "$timeout" '--plan[preview routing]' '--no-cache[bypass cached results]'
+                  '--transitive[include indirectly dependent test assemblies]'
                   '(--net)--unity[run only in Unity]' '(--unity)--net[run only on .NET]')
       elif [[ $action == ignore ]]; then
         options+=('(-r --reason --remove --set-reason)'{-r,--reason}'[reason for ignoring]:reason:'

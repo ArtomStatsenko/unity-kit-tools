@@ -3,7 +3,9 @@
 
   kit-test                    the branch's tests: test assemblies that reference what it changed (an asset
                               it changed: those whose code reads files or assets too)
-  kit-test affected           tests in changed assemblies and their dependents
+  kit-test affected           tests in changed assemblies and their direct dependents
+  kit-test affected --transitive
+                              also test assemblies that depend on changed assemblies indirectly
   kit-test --all              every EditMode test, like kit-unity --all (Integration left out the same way)
   kit-test [name …] [-n NS …] tests whose full name matches a regex, or in a namespace and the nested ones;
                               like kit-unity, they OR
@@ -16,7 +18,7 @@
   .kit-test-ignore            project-root file: full test, fixture or namespace names, one per line; # comments
                               only assemblies with exclusions use Unity (or --net) and bypass verdicts and learning
 
-  --base REF                  the branch's base for the default scope (as kit-asm check)
+  --base REF                  comparison base (or KIT_BASE, then branch.<name>.kitBase)
   --code-only                 only changed assemblies and their dependent test assemblies
   --net                       .NET only: no Unity, the rest is written for kit-unity --names
                               (no result cache; [UnityTest] cases go straight to the Unity tail)
@@ -1858,7 +1860,7 @@ def scope(argv, info, catalog=None, rerun=None):
         bare = [f"^{re.escape(without_instance(name))}$" for kind, name in rerun if kind == "test" and without_instance(name) != name]
         tests = picked_by(re.compile(pattern), edit_mode_tests(info), info, catalog or {}, re.compile("|".join([pattern] + bare)))
         return tests, pattern, f"{len(tests)} test assemblies with the last run's {len(rerun)} failures", False, net_only, []
-    rest = [arg for arg in argv if arg not in ("--all", "--code-only", "--net", "--no-cache", "--unity")]
+    rest = [arg for arg in argv if arg not in ("--all", "--code-only", "--direct", "--net", "--no-cache", "--unity")]
     namespaces = []
     while rest:
         arg = rest.pop(0)
@@ -1894,6 +1896,9 @@ def scope(argv, info, catalog=None, rerun=None):
     if everything:
         return tests, None, f"every EditMode test assembly ({len(tests)})", True, net_only, []
     changed, base_note = prune.branch_changes(base)
+    if "--direct" in argv:
+        users, _ = prune.touched(changed, info, include_direct_users=True)
+        return [name for name in tests if name in users], None, f"{base_note} · code only · direct references", False, net_only, []
     touched, _ = prune.touched(changed, info)
     users = set(prune.dependents(touched))
     # an asset the branch changed (a prefab, a .json a test reads) reaches the tests whose code reads files or
@@ -2531,7 +2536,12 @@ def graph_run(argv, json_to=None):
     if kit_help.show("kit-test", help_args, __doc__):
         return 0
     if argv[:1] == ["affected"]:
-        argv = ["--code-only", *argv[1:]]
+        direct, transitive = "--direct" in argv, "--transitive" in argv
+        if direct and transitive:
+            prune.die("--direct and --transitive cannot be combined")
+        argv = ["--code-only", *(arg for arg in argv[1:] if arg != "--transitive")]
+        if not (direct or transitive):
+            argv.append("--direct")
     if argv[:1] in (["ignore"], ["kill"]) and "--json" in (ignore_flags if ignore_flags is not None else argv[1:]):
         command = argv[0]
         arguments = ignore_args if command == "ignore" else argv[1:].copy()
@@ -2563,6 +2573,8 @@ def graph_run(argv, json_to=None):
         return status_or_kill(argv[0])
     MESSAGES.clear()
     DETAILS.clear()
+    if "--direct" in argv and "--code-only" not in argv:
+        prune.die("--direct requires kit-test affected")
     if "--code-only" in argv and {"--all", "--failed", "--report"}.intersection(argv):
         prune.die("affected scope cannot be combined with --all, --failed or --report")
     if "--report" in argv:

@@ -27,8 +27,8 @@ Options
   --details    check/fix: list changed input paths and retained conditional imports and references
   --apply      edit the files, compile what was edited, put it all back if that fails
   --only       narrow to these references / namespaces / engine types / blockers
-  --base REF   the base (or KIT_BASE, kit-test's too); by default the merge-base with the nearest
-               of the remote's default branch, origin/main, origin/master and local main/master
+  --base REF   the base (or KIT_BASE, then branch.<name>.kitBase in Git config)
+               otherwise use the nearest of the remote's default branch, origin/main, origin/master and local main/master
   asm          an exact assembly name or an unambiguous dotted suffix
 
 Good to know
@@ -1944,14 +1944,14 @@ def apply_usings(found, hint=True):
     return not_edited
 
 
-def touched(changed, info, base=None):
+def touched(changed, info, base=None, *, include_direct_users=False):
     """(our assemblies with scripts that own a changed .cs or .asmdef, the changed .cs files). Three kinds of
     assembly vanish from the build, and every assembly here that references one (by name or GUID) no
     longer compiles, so it comes in: one the branch deleted (its asmdef was on the base and is gone — at
     the top or nested in another, so every deleted path is looked up there, not only one with no owner
     here), one the branch left without a script of its own (its last .cs deleted or moved out, the
     asmdef still there: Unity builds nothing for it), and one renamed in place (a reference by the old name or
-    the old GUID)."""
+    the old GUID). With include_direct_users, also include direct users of assemblies that still exist."""
     home = homes(info)
     dirs = list(home)
     routing = [path for path in changed if path.endswith(".asmref")]
@@ -1967,9 +1967,10 @@ def touched(changed, info, base=None):
     emptied.update(name for name in old_owners if name in info and not scripts(info[name]["dir"]))
     vanished = (old_owners - info.keys()) | set(gone) | {f"GUID:{value}" for value in gone.values() if value} | emptied \
         | {f"GUID:{guid_of(info[name])}" for name in emptied if guid_of(info[name])} | renamed_assemblies(code, base or LAST_BASE)
-    if vanished:
+    referenced = vanished | targets if include_direct_users else vanished
+    if referenced:
         targets |= {name for name, entry in info.items()
-                    if scripts(entry["dir"]) and vanished & (DEPS.get(name, set()) | set(entry["d"].get("references", [])))}
+                    if referenced & (DEPS.get(name, set()) | set(entry["d"].get("references", []))) and scripts(entry["dir"])}
     return sorted(targets - emptied), {path for path in changed if path.endswith(".cs")}
 
 
@@ -2070,6 +2071,10 @@ def branch_changes(base=None):
     both sides of a rename included; the base, for the header)."""
     stage("Diff branch")
     found, base = [], base or os.environ.get("KIT_BASE")
+    if not base and (branch := git("branch", "--show-current")):
+        setting = subprocess.run(["git", "config", "--get", f"branch.{branch[0]}.kitBase"],
+                                 capture_output=True, text=True, encoding="utf-8", errors="surrogateescape")
+        base = setting.stdout.strip() or None
     candidates = [base] if base else [*BASES, "main", "master"]
     for ref in candidates:
         if found and ref in ("main", "master") and not base:

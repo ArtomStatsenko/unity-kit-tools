@@ -1342,11 +1342,23 @@ code, ran, _, _ = run_main([], {"Old": None, "Loader": loader}, ["Old", "Loader"
                            branch=[], changed=["Assets/Game/Loader/Data/config.json", "Assets/Game/Old/Notes.md"])
 expect("branch with an asset changed and no code: the tests that read files run, the others not", (code, ran), (0, ["Loader"]))
 
-for selector in ("affected", "--code-only"):
-    code, ran, _, _ = run_main([selector], {"Old": None, "Loader": loader}, ["Old", "Loader"],
+for selector in (["affected", "--transitive"], ["--code-only"]):
+    code, ran, _, _ = run_main(selector, {"Old": None, "Loader": loader}, ["Old", "Loader"],
                                old | {"N.LoaderTests": {"asm": "Loader", "tests": ["N.LoaderTests.T"]}},
                                branch=["Old"], changed=["Assets/Game/Old/Old.cs", "Assets/Game/Loader/Data/config.json"])
     expect(f"{selector} keeps code-affected tests and ignores asset expansion", (code, ran), (0, ["Old"]))
+
+for options, expected_assemblies in (([], ["Direct", "Old"]), (["--direct"], ["Direct", "Old"]),
+                                     (["--transitive"], ["Direct", "Indirect", "Old"])):
+    sources = {"Old": None, "Direct": None, "Indirect": None, "Loader": loader}
+    catalog = {f"N.{name}Tests": {"asm": name, "tests": [f"N.{name}Tests.T"]} for name in sources}
+    with patch.multiple(graph.prune, OURS={}, DEPS={},
+                        branch_changes=lambda base: ([f"{graph.prune.REPO}/src/Old/Old.cs", "Assets/config.json"], "branch")):
+        code, ran, calls, output = run_main(["affected", "--plan", "--json", *options], sources, list(sources), catalog,
+                                           deps={"Direct": ["Old"], "Indirect": ["Direct"]})
+    plan = json.loads(output)
+    expect(f"affected {options} plans only the selected assemblies",
+           (code, ran, calls, [item["name"] for item in plan["assemblies"]]), (0, [], [], expected_assemblies))
 
 # All from the cache: a name pattern that picks only a fixture not here (another branch's) matched nothing: 4.
 code, _, _, _ = run_main(["N.RemovedTests"], {"Old": None}, ["Old"], old | {"N.RemovedTests": {"asm": "Old", "tests": ["N.RemovedTests.T"]}},

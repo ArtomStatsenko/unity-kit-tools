@@ -334,6 +334,27 @@ def branch_repo(files, change):
     return changed, info
 
 
+with tempfile.TemporaryDirectory() as root, contextlib.chdir(root), patch.dict(os.environ, KIT_BASE=""):
+    def create_stack(git):
+        git("switch", "-c", "stack/parent")
+        with open("Assets/Parent.cs", "w") as file:
+            file.write("class Parent {}")
+        git("add", "."); git("commit", "-qm", "parent")
+        git("switch", "-c", "stack/feature")
+        git("config", "branch.stack/feature.kitBase", "stack/parent")
+        with open("Assets/Feature.cs", "w") as file:
+            file.write("class Feature {}")
+
+    changed, _ = branch_repo({"Assets/Root.asmdef": '{"name": "Root"}'}, create_stack)
+    expect("branch: local base excludes the parent branch's files", changed, ["Assets/Feature.cs"])
+    with patch.dict(os.environ, KIT_BASE="origin/main"):
+        expect("branch: KIT_BASE overrides the configured base", prune.branch_changes()[0],
+               ["Assets/Feature.cs", "Assets/Parent.cs"])
+        expect("branch: an explicit base overrides KIT_BASE", prune.branch_changes("HEAD")[0], [])
+    subprocess.run(["git", "switch", "--detach", "-q"], check=True)
+    expect("branch: detached HEAD uses the default base", prune.branch_changes()[0], ["Assets/Feature.cs", "Assets/Parent.cs"])
+
+
 # load: an asmdef not yet added to git counts (with or without its .meta); a tracked one deleted from disk does not
 with tempfile.TemporaryDirectory() as root, contextlib.chdir(root):
     git = lambda *args: subprocess.run(["git", *args], capture_output=True, text=True, check=True)
@@ -567,6 +588,12 @@ with tempfile.TemporaryDirectory() as root, contextlib.chdir(root):
     changed, info = branch_repo(files, lambda git: git("rm", "-rq", "Assets/Game/Ünï"))
     expect("branch: a deleted assembly under a non-ASCII path (git quotes it without -z) brings in its users",
            prune.touched(changed, info)[0], ["N.Use"])
+with tempfile.TemporaryDirectory() as root, contextlib.chdir(root):
+    files = asm("Removed", "N.Removed", "r1") | asm("Direct", "N.Direct", "d1", ["GUID:r1"]) \
+        | asm("Indirect", "N.Indirect", "i1", ["N.Direct"])
+    changed, info = branch_repo(files, lambda git: git("rm", "-rq", "Assets/Game/Removed"))
+    expect("branch: only direct users of a deleted assembly are included",
+           prune.touched(changed, info, include_direct_users=True)[0], ["N.Direct"])
 with tempfile.TemporaryDirectory() as root, contextlib.chdir(root):
     files = asm("A", "N.A", "a1", scripts=("Only.cs",)) | asm("C", "N.C", "c1", scripts=("C.cs",)) \
         | asm("Use", "N.Use", "u1", ["N.A"], ("U.cs",)) | asm("Other", "N.Other", "o1", scripts=("O.cs",))

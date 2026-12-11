@@ -32,12 +32,19 @@ For `kit-sub`, put help flags before `FILE`; after `FILE`, `-h` and `--help` can
 
 Runs EditMode tests with learned routing between the .NET host and Unity. The default scope is the test assemblies affected by the branch's changed code/assets; `--base REF` selects the comparison base explicitly.
 
+Set a persistent base for the current branch using local Git config. The branch commands in `kit-test` and `kit-asm` look for `--base REF` first, then `KIT_BASE`, then the configured branch base, then the usual default-branch candidates.
+
+```sh
+git config --local "branch.$(git branch --show-current).kitBase" origin/parent-branch
+```
+
 Use `kit-test --details` for per-assembly diagnostics, Unity log paths and the complete list of failed tests. The terminal shows live progress and a measured result for each completed stage. Each Unity run keeps its child output in `Library/kit-test/unity-<wave>/kit-unity.log`. The final `Total` line reports elapsed time across concurrent runners.
 
 ```text
 kit-test --plan
 kit-test
 kit-test affected --base origin/develop
+kit-test affected --transitive
 kit-test --all
 kit-test ExampleTests
 kit-test -n Company.Product.Tests
@@ -51,7 +58,8 @@ Names are regular expressions against full test names. Names and `-n` namespaces
 | Option or command | Behavior |
 | --- | --- |
 | `--plan` | Print routing, cached assemblies, and planned Unity runs; execute no tests. |
-| `affected` | Run EditMode tests in assemblies touched by the same Git diff as `kit-asm check` and their direct or transitive dependents. Asset changes do not expand the selection. |
+| `affected` | Run changed EditMode test assemblies and those with a direct reference to a changed assembly. Uses the same Git diff as `kit-asm check`. Compilation still builds the dependencies needed by those tests. |
+| `affected --transitive` | Also select test assemblies that depend on a changed assembly indirectly. |
 | `--all` | Full known EditMode scope rather than the branch scope. |
 | `--failed` | Rerun outstanding failures from the last run, using normal routing. |
 | `--report [name …]` | Show recorded failures, stacks, and compile errors without running. |
@@ -204,7 +212,7 @@ kit-asm core
 
 `check` and `fix` target the branch's affected code. `compile` also checks assemblies that depend on the changed ones. `refs`, `usings`, `engine`, and `core` inspect the full project unless narrowed by names/options. `check` and `fix` summarize imports and references kept for conditional code. Add `--details` for compiler versions, the thread count, imports by file, and references by assembly. If inputs change during the run, the warning counts files by type. With `--details`, it lists each affected path as added, modified, or removed. `check` shows elapsed time once at the end, including time spent on confirmation and any fixes. An interactive `check` with findings asks `Apply fixes? [y/N]`. Press `y` to apply immediately, or `n` or Enter to keep the preview. JSON, redirected input/output and CI runs only report findings. A later `fix` reuses a matching check result, rechecks references in assemblies whose imports it edits, and compiles the changes. For conditional imports, `check` and `fix` compare the syntax of each import’s scope across symbol combinations. They keep the import if its scope changes while it is active or the file tests more than five distinct symbols. For assemblies that can run in a Player, conditional declarations in another source file require a Player profile to verify an import removal. Each available Player profile must preserve the compiled DLL, documentation and diagnostics. Rollback preserves files changed by another writer and reports their paths. All nine assembly commands accept `--json`. A partial `compile` with missing compiler response files returns code 1. Use exact assembly names, or an unambiguous dotted suffix; an ambiguous short name must be expanded.
 
-`normalize-refs string|guid` normalizes outgoing `references` in branch-touched `.asmdef` files. It uses the same base selection as `check` (`--base REF` or `KIT_BASE`) and includes committed, uncommitted, and untracked changes. Owners of changed `.cs`, `.asmdef`/`.meta`, and `.asmref`/`.meta` files are selected, including assemblies without scripts. Unrelated assemblies and inbound references are outside this scope.
+`normalize-refs string|guid` normalizes outgoing `references` in branch-touched `.asmdef` files. It uses the same base selection as `check` (`--base REF`, `KIT_BASE`, or the configured branch base) and includes committed, uncommitted, and untracked changes. Owners of changed `.cs`, `.asmdef`/`.meta`, and `.asmref`/`.meta` files are selected, including assemblies without scripts. Unrelated assemblies and inbound references are outside this scope.
 
 The preview offers confirmation in a terminal; `--apply` writes immediately. `string` uses assembly names, while `guid` uses `GUID:<value>` from each target's `.asmdef.meta`. Targets resolve from assets, embedded packages, and the available package cache. Every reference must resolve uniquely; unresolved/ambiguous targets or a missing GUID stop the operation before any files are written. Reference order, duplicates, BOM, line endings, and unrelated JSON formatting are preserved. Only `.asmdef` `references` arrays change; `.asmref` files and `precompiledReferences` stay as they are. This operation needs no Unity/compiler and validates target identity rather than compiling.
 
