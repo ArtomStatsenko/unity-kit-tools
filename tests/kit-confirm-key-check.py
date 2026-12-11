@@ -14,11 +14,18 @@ import termios
 
 bin_dir = Path(__file__).resolve().parents[1] / "bin"
 command = [sys.executable, "-c", 'from kit_preview import confirm; raise SystemExit(0 if confirm("Apply?") else 1)']
-for key, expected in [(b"y", 0), (b"n", 1), (b"\r", 1)]:
+for queued, key, expected in [
+    (b"", b"y", 0), (b"", b"n", 1), (b"", b"\r", 1),
+    (b"", b"local prompt % kit\nkit-test status\n", 1),
+    (b"", b"y\nkit-test status\n", 1),
+    (b"y\nkit-test status\n", b"n", 1),
+]:
     master, slave = pty.openpty()
     try:
         flags = termios.ICANON | termios.ECHO | termios.ISIG
         original = termios.tcgetattr(slave)[3] & flags
+        if queued:
+            os.write(master, queued)
         with subprocess.Popen(command, cwd=bin_dir, stdin=slave, stdout=slave, stderr=slave) as proc:
             try:
                 output = b""
@@ -31,6 +38,7 @@ for key, expected in [(b"y", 0), (b"n", 1), (b"\r", 1)]:
                 if proc.poll() is None:
                     proc.kill()
         assert termios.tcgetattr(slave)[3] & flags == original
+        assert not select.select([slave], [], [], 0)[0], (queued, key, "input left for the shell")
     finally:
         os.close(master)
         os.close(slave)
