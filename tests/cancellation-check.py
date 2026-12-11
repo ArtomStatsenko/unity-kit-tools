@@ -4,9 +4,11 @@ from pathlib import Path
 import importlib.machinery
 import importlib.util
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parent.parent
@@ -74,4 +76,49 @@ with tempfile.TemporaryDirectory(prefix='kit-private-runtime-') as tmp:
             except PermissionError:
                 pass
             first.chmod(0o700)
-print('✓ reader failure waits for cooperative child cleanup before propagating')
+
+if os.name == "posix":
+    with tempfile.TemporaryDirectory(prefix="kit-interrupt-") as tmp:
+        root = Path(tmp)
+        entry = ROOT / "bin" / "kit-test"
+        ready = root / "joining"
+        harness = root / "interrupt.py"
+        wait_for_editor = f"""
+def graph_run(argv, json_to=None):
+    global OUT, CACHE
+    OUT = {str(root / 'out')!r}
+    CACHE = {str(root / 'cache')!r}
+    platform.process_identity = lambda pid: str(pid)
+    platform.process_command = lambda pid: "kit-test"
+    platform.psutil.Process = lambda: type("Process", (), {{"children": lambda self: []}})()
+    mark_running(argv)
+    worker = threading.Thread(target=threading.Event().wait, daemon=True)
+    worker.start()
+    Path({str(ready)!r}).touch()
+    worker.join()
+"""
+        harness.write_text(
+            f"__file__ = {str(entry)!r}\n"
+            f"source = open(__file__, encoding='utf-8').read().replace("
+            f"'if __name__ == \"__main__\":', {wait_for_editor!r} + '\\nif __name__ == \"__main__\":', 1)\n"
+            "exec(compile(source, __file__, 'exec'))\n",
+            encoding="utf-8",
+        )
+        env = dict(os.environ, UT_STATUS_FILE="", UT_HISTORY_FILE="")
+        with subprocess.Popen([sys.executable, str(harness), "affected"], cwd=root, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+            try:
+                deadline = time.monotonic() + 5
+                while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert ready.exists(), "CLI did not reach its Unity join"
+                process.send_signal(signal.SIGINT)
+                stdout, stderr = process.communicate(timeout=10)
+                assert process.returncode == 130 and "interrupted" in stdout, (process.returncode, stdout, stderr)
+                assert "Traceback" not in stderr and stdout.count("Total · ") == 1, (stdout, stderr)
+                assert not (root / "out" / "run.json").exists()
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+print('✓ reader failures and Ctrl+C use cooperative shutdown')

@@ -1328,6 +1328,7 @@ BOARD_HISTORY = None
 EXPECT = {}  # {Unity run label: the seconds it should take}, set by its wave before unity_run
 RUN = {}  # this run, as Library/kit-test/run.json has it for kit-test status: mark_running starts it
 RUN_LOCK = threading.Lock()
+STOP_LOCK = threading.Lock()
 
 
 def note_unity(label, record, result=None):
@@ -3493,8 +3494,12 @@ def children():
 
 
 def stop_run(why, verdict, code):
-    """Stop this run, from another thread (--timeout's timer, kit-test kill's SIGTERM): its kit-unity runs (their EXIT trap
+    """Stop this run from another thread (Ctrl+C, --timeout, kit-test kill): its kit-unity runs (their EXIT trap
     stops Unity and lets the mirror go), its .NET hosts and compiles; then the verdict line, and exit code."""
+    if not STOP_LOCK.acquire(blocking=False):
+        return
+    if TICKING:
+        TICKING[0].set()
     os.makedirs(CACHE, exist_ok=True)
     lock = open(f"{CACHE}/.lock", "w", encoding="utf-8")
     fcntl.flock(lock, fcntl.LOCK_EX)  # held to the exit: the run's own save() of a half run waits, and never writes
@@ -3538,6 +3543,12 @@ def stop_run(why, verdict, code):
     if EVENTS:
         EVENTS.finish(code)
     os._exit(code)
+
+
+def interrupt_run(_signum, _frame):
+    if not RUN.get("pid"):
+        raise KeyboardInterrupt
+    threading.Thread(target=stop_run, args=("Ctrl+C", "interrupted", 130)).start()
 
 
 def running():
@@ -4050,6 +4061,8 @@ if __name__ == "__main__":
     code = 1
     tail = None
     try:
+        if not inspection:
+            signal.signal(signal.SIGINT, interrupt_run)
         if status_file and not inspection:
             BOARD, BOARD_HISTORY = status_file, history_file
             head = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, encoding="utf-8").stdout.strip()
@@ -4069,8 +4082,7 @@ if __name__ == "__main__":
             print(stop.code, file=sys.stderr)
     except KeyboardInterrupt:
         code = 130
-        if not EVENTS:
-            raise
+        say("✗ interrupted")
     except Exception:
         if not EVENTS:
             raise
