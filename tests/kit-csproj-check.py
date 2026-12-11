@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert compiles('A')==['../external.cs','Assets/A/B/y.cs','Assets/A/gone.cs','Assets/A/x.cs','Library/PackageCache/ext.cs']
     result=run();assert result.returncode==0,result.stderr
     assert compiles('A')==['../external.cs','Assets/A/new.cs','Assets/A/x.cs','Library/PackageCache/ext.cs']
-    assert result.stdout.splitlines()[-1]=='✓ 1 csproj updated, 1 up to date'
+    assert result.stdout.splitlines()[-1]=='✓ Sync projects · 1 updated · 1 up to date'
     data=(root/'A.csproj').read_bytes();assert data.startswith(b'\xef\xbb\xbf') and data.count(b'\r\n')==9 and b'None' in data
     write('Assets/C/C.asmdef','{"name":"C"}')
     before = {p.name: p.read_bytes() for p in root.glob('*.csproj')}

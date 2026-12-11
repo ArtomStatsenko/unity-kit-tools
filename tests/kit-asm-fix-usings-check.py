@@ -53,7 +53,7 @@ namespace Fallback {
     name = "Fixture"
     files = [str(p.resolve()) for p in Path("Assets").glob("*.cs")]
     asm.update(REPO=root, TMP=root, BASE=root, CSC=csc, DOTNET="dotnet", OURS={name: "Assets"},
-               rsp_lines=lambda *args: (flags, files), fingerprint=lambda _: source.read_bytes())
+               rsp_lines=lambda *args: (flags, files), input_snapshot=lambda _: {str(source): source.read_bytes()})
     ok, found, errors = asm["unused_usings"](name, csc, analyzers)
     assert ok and found == [(os.path.normpath(str(source)), 1)], (found, errors)
     original = source.read_bytes()

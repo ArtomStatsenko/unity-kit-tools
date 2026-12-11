@@ -12,6 +12,10 @@ def run(name):
     runpy.run_path(sys.argv[0], run_name='__main__')
 
 
+def menu():
+    run('kit')
+
+
 def test():
     run('kit-test')
 

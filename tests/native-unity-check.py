@@ -75,6 +75,19 @@ with tempfile.TemporaryDirectory(prefix='native-unity-check-') as directory:
     check((collision_repo / '.git' / 'index').read_bytes() == before_index, 'snapshot leaves the real index byte-for-byte unchanged')
     check(ut.git(collision_repo, 'show', ':tracked.cs').stdout == 'BBB', 'snapshot preserves staged bytes distinct from working bytes')
 
+    with patch.dict(os.environ, {'KIT_CACHE_DIR': str(root / 'snapshot-cache')}):
+        first = ut.snapshot(collision_repo)
+        assert ut.snapshot(collision_repo) == first
+        if ut.snapshot_stamp(collision_repo, collision_repo / '.git/index'):
+            with patch.object(ut, 'build_snapshot', side_effect=AssertionError('unchanged tree rehashed')):
+                assert ut.snapshot(collision_repo) == first
+        tracked.write_text('DDD')
+        os.utime(tracked, (1577934245, 1577934245))
+        updated = ut.snapshot(collision_repo)
+        assert updated != first and ut.git(collision_repo, 'show', updated + ':tracked.cs').stdout == 'DDD'
+        (collision_repo / 'untracked').write_text('new')
+        assert ut.snapshot(collision_repo) != updated
+
     unborn = root / 'unborn'
     unborn.mkdir()
     subprocess.run(['git', 'init', '-q', str(unborn)], check=True)
@@ -94,7 +107,9 @@ log.write_text('Executing IPrebuildSetup for: fixture\\n')
 if os.environ.get('FAKE_READY'):
     Path(os.environ['FAKE_READY']).write_text(str(os.getpid()))
 time.sleep(float(os.environ.get('FAKE_HOLD', '.05')))
-if os.environ.get('FAKE_BROKEN'):
+if os.environ.get('FAKE_MIXED'):
+    Path(value('-testResults')).write_text('<test-run total="3" passed="1" failed="1" skipped="1">' + ''.join('<test-case fullname="Example.Tests.'+state+'" result="'+state+'"/>' for state in ['Passed','Failed','Skipped']) + '</test-run>')
+elif os.environ.get('FAKE_BROKEN'):
     Path(value('-testResults')).write_text('not XML')
 else:
     total = os.environ.get('FAKE_TOTAL', '1')
@@ -117,6 +132,12 @@ sys.exit(int(os.environ.get('FAKE_EXIT', '0')))
     check(scope.unity_filter == '(?:A)|(?:B)|(?:^Example\\.Tests\\.)', scope.unity_filter)
     check(ut.name_pattern('Foo(1') == 'Foo\\(1', 'invalid regex is literal')
     check(ut.name_pattern('a;b') == r'a\x3Bb', 'semicolon stays within one filter')
+    for pattern in (r'^a;b$', r'^a\;b$', r'^a\\;b$'):
+        with patch.dict(os.environ, {'GT_TEST_FILTER': pattern, 'GT_TEST_EXCLUDE': ''}):
+            selected = ut.Scope(ut.Options(['EditMode', '-a', 'Example.Tests']), results).unity_filter
+        assert ';' not in selected
+        for name in ('a;b', r'a\;b', 'a', 'b'):
+            assert bool(ut.re.search(selected, name)) == bool(ut.re.search(pattern, name))
     check(ut.parts('Foo(True,False)') == ['Foo(True,False)'], 'case arguments retain comma')
     check(ut.parts('Foo(1,2),Bar') == ['Foo(1,2)', 'Bar'], 'split commas outside argument groups')
     check(ut.parts('A{1,3},[a,b],Bar') == ['A{1,3}', '[a,b]', 'Bar'], 'regex quantifiers and classes retain commas')
@@ -147,9 +168,13 @@ sys.exit(int(os.environ.get('FAKE_EXIT', '0')))
     check(cli('--dry-run', '--names', str(root / 'missing')).returncode == 1, 'missing names file rejected')
     check(cli('EditMode').returncode == 1, 'whole run requires --all')
 
+    original_stamp = (source / 'Assets' / 'A.cs').stat().st_mtime_ns
     answer = cli('--all')
-    check(answer.returncode == 0 and '✓ 1/1' in answer.stdout, answer.stdout + answer.stderr)
+    check((source / 'Assets' / 'A.cs').stat().st_mtime_ns == original_stamp, 'empty mirror skips history dating')
+    check(answer.returncode == 0 and '✓ 1/1 passed\n' in answer.stdout, answer.stdout + answer.stderr)
+    check('unity   ' not in answer.stdout and answer.stdout.splitlines()[-1].startswith('Total · '), 'redirected runs show only permanent output')
     check((mirror / 'Assets' / 'A.cs').read_text() == 'AAA', 'source copied')
+    check(not (mirror / 'Logs' / 'last-tree').exists(), 'fresh mirror copies files without hashing a redundant tree')
     check(not (mirror / 'Logs' / '.run.lock').exists() and not (results / '.source.lock').exists(), 'locks released')
     check(json.loads((root / 'board.json').read_text())['exit'] == 0, 'board final exit')
     check(cli('status', '--wait').returncode == 0, 'wait returns saved summary')
@@ -168,9 +193,13 @@ sys.exit(int(os.environ.get('FAKE_EXIT', '0')))
     answer = cli('--all', extra={'FAKE_TOTAL': '0'})
     check(answer.returncode == 4, 'zero-test whole run is not green')
     answer = cli('--all', extra={'FAKE_BROKEN': '1'})
-    check(answer.returncode == 3, 'malformed results are not green')
+    check(answer.returncode == 3 and '  results:' not in answer.stdout and answer.stdout.splitlines()[-1].startswith('Total · '), 'compact malformed result')
+    answer = cli('--details', '--all', extra={'FAKE_BROKEN': '1'})
+    check(answer.returncode == 3 and '  results:' in answer.stdout and 'Test result' in answer.stdout, 'detailed malformed result')
     answer = cli('--all', extra={'FAKE_EXIT': '17'})
     check(answer.returncode == 3, 'nonzero editor exit with green leaves is not green')
+    mixed = cli('--all', extra={'FAKE_MIXED': '1'})
+    check(mixed.returncode == 2 and '✗ 1/3 passed · 1 failed · 1 skipped\n' in mixed.stdout, mixed.stdout)
     answer = cli('--timeout', '1', '--all', extra={'FAKE_HOLD': '30'})
     check(answer.returncode == 5, answer.stdout)
     check(not (mirror / 'Logs' / '.run.lock').exists(), 'timeout frees mirror only after stopping editor')
@@ -267,6 +296,39 @@ sys.exit(int(os.environ.get('FAKE_EXIT', '0')))
     mirrored = json.loads((mirror / 'Packages/manifest.json').read_text())['dependencies']
     check(Path(mirrored['external'][5:]).resolve() == shared.resolve() and mirrored['embedded'] == deps['embedded'], 'mirror package paths')
     check(json.loads(manifest.read_text())['dependencies'] == deps and ut.sync_mirror(source, mirror) == 0, 'stable mirror manifest')
+
+    # Only a compatible built-in package may be substituted in a disposable mirror.
+    framework = 'com.unity.test-framework'
+    builtin = root / 'editor-data/Resources/PackageManager/BuiltInPackages' / framework
+    runtime = builtin / ut.FILTER_SOURCE
+    runtime.parent.mkdir(parents=True)
+    original = ('            AddFilters(filters, groupNames, OptimizedGroupFilter);\n'
+                '            AddFilters(filters, assemblyNames, s => new AssemblyNameFilter(s));\n')
+    runtime.write_text(original)
+    task = builtin / ut.TREE_SOURCE
+    task.parent.mkdir(parents=True)
+    task.write_text(ut.TREE_BUILD)
+    (builtin / 'package.json').write_text(json.dumps({'version': '1.6.0'}))
+    lock = source / 'Packages/packages-lock.json'
+    lock.write_text(json.dumps({'dependencies': {framework: {'version': '1.6.0', 'source': 'builtin'}}}))
+    deps[framework] = '1.6.0'
+    manifest.write_text(json.dumps({'dependencies': deps}))
+    with patch.dict(os.environ, {'GT_RUN_ID': 'test'}), patch.object(ut.platform, 'editor_data', return_value=root / 'editor-data'):
+        assert ut.assembly_first_framework(source, mirror, 'editor', False) is None
+        staged = ut.assembly_first_framework(source, mirror, 'editor', True)
+        assert staged.is_relative_to(mirror) and runtime.read_text() == original
+        assert (staged / ut.FILTER_SOURCE).read_text().splitlines() == original.splitlines()[::-1]
+        assert (staged / ut.TREE_SOURCE).read_text() == ut.SCOPED_DISCOVERY + ut.TREE_BUILD
+        assert task.read_text() == ut.TREE_BUILD
+        assert ut.assembly_first_framework(source, mirror, 'editor', False) == staged
+        ut.sync_mirror(source, mirror, framework=staged)
+        assert json.loads((mirror / 'Packages/manifest.json').read_text())['dependencies'][framework] == 'file:' + staged.as_posix()
+        assert json.loads(manifest.read_text())['dependencies'] == deps
+        runtime.write_text('a different framework implementation')
+        assert ut.assembly_first_framework(source, mirror, 'editor', True) is None
+        runtime.write_text(original)
+        lock.write_text(json.dumps({'dependencies': {framework: {'version': '1.6.0', 'source': 'registry'}}}))
+        assert ut.assembly_first_framework(source, mirror, 'editor', True) is None
 
     progress_log = root / 'phases.log'
     phases = ut.log_phases(progress_log)
@@ -479,8 +541,12 @@ sys.exit(int(os.environ.get('FAKE_EXIT', '0')))
         check(stop.call_count == 1 and ut.platform.process_command(stop.call_args.args[0]) is None, 'cancelled Git-like subprocess is stopped before returning')
     large = root / 'large-source'
     large.write_bytes(b'x' * (3 * 1024 * 1024))
+    independent = root / 'independent-copy'
+    ut.copy_content(large, independent)
+    independent.write_bytes(b'changed mirror')
+    check(large.read_bytes() == b'x' * (3 * 1024 * 1024), 'mirror writes keep the source independent')
     partial = root / 'partial-copy'
-    with patch.object(ut.platform, 'stop_requested', side_effect=[False, True]):
+    with patch.object(ut, 'clone_file', return_value=False), patch.object(ut.platform, 'stop_requested', side_effect=[False, True]):
         try: ut.copy_content(large, partial)
         except ut.StopRequested: pass
         else: raise AssertionError('file sync ignored cooperative stop')

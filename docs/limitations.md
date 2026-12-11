@@ -16,7 +16,7 @@ Self-checks use temporary projects, fake editor processes, or the NUnit .NET hos
 
 The default branch scope follows changed files to affected project assemblies and their test dependants. It is narrower than the whole project. Confirm the chosen base with `--base REF` when automatic base selection does not match the intended comparison, and inspect `--plan` before relying on the scope.
 
-Assembly discovery covers `.asmdef` files in assets and embedded packages. Tests in generated default assemblies or external packages may only be known through the catalog from an earlier Unity run. `kit-unity EditMode --all` is the direct whole-platform route when complete Unity discovery is needed.
+Assembly discovery covers `.asmdef` files in assets and embedded packages. A warm `kit-test --all` also checks the compiler template for registry packages with editor test declarations. Other tests in generated default assemblies or external packages can enter the catalog through a full Unity discovery run. `kit-unity EditMode --all` runs the whole platform directly.
 
 Source inspection is an approximation of C# syntax. Conditional compilation, nested/generic fixtures, dynamically generated cases, and sources that need the editor can make static discovery incomplete. The runner uses Unity listing or a whole-assembly run where possible; a selected test that cannot be accounted for must not be treated as passed.
 
@@ -24,7 +24,7 @@ Source inspection is an approximation of C# syntax. Conditional compilation, nes
 
 ## Persistent test exclusions
 
-`kit-test` reads `.kit-test-ignore` from the current Unity project root. A nonempty list reduces test coverage, including for `--all`: a successful excluded run does not validate the omitted tests. Filtered runs use Unity unless `--net` is explicit and bypass result-cache reuse and routing learning; they can take longer. Parameterized cases must use the runner's literal full name, whose formatting can differ between Unity and .NET; exclude the method to cover all cases in both engines. Direct `kit-unity` runs keep their own selection rules.
+`kit-test` reads `.kit-test-ignore` from the current Unity project root. A nonempty list reduces test coverage, including for `--all`: a successful excluded run does not validate the omitted tests. Assemblies with excluded tests use Unity unless `--net` is explicit and bypass result-cache reuse and routing learning; they can take longer. Parameterized cases must use the runner's literal full name, whose formatting can differ between Unity and .NET; exclude the method to cover all cases in both engines. Direct `kit-unity` runs keep their own selection rules.
 
 The `kit-test ignore NAME … --reason TEXT` command appends literal entries and comments without discovering tests; a typo may match nothing. `--reason` keeps comments on duplicate entries; use `--set-reason` to change reasons and `--remove` to delete exact entries. Removing a method entry cannot override a remaining fixture/namespace rule. Updating any missing reason target fails without changes. Comment blocks immediately before names belong to that group and are removed if the entire group is deleted or moved; separate general notes with a blank line.
 
@@ -39,6 +39,15 @@ A new method in an eligible fixture may receive a provisional .NET result before
 Test-side initialization hooks can execute in the host; production/editor startup code is not reproduced in full. Static state, native plugins, environment variables, external processes, timing, and editor lifecycle can differ. A failure on .NET is retried in Unity in the normal route; `--net` intentionally does not perform that fallback.
 
 NUnit can report suite-level failures or an empty selection differently from individual test cases. Keep the command's exit code and accounting diagnostics. A list of passed leaves alone is insufficient evidence of a successful run.
+
+### Failure differences observed in full EditMode runs
+
+In a comparison of 23,690 cases on one project revision, `kit-test --all --no-cache` reported 43 failures. Two full Unity batch runs reported 55 and 52 failures. All 43 failures from `kit-test` failed in both Unity runs. The remaining 19 distinct cases broke down as follows.
+
+- Twelve RPC cases exceeded their five-second response deadline in one full Unity run. Five streaming cases observed missing or stale messages in one full Unity run. All 17 passed in the other full Unity run and in the first Unity wave of `kit-test`.
+- Two tests that force garbage collection exceeded the 180-second timeout in both full Unity runs and passed in a focused Unity run. In `kit-test`, the coroutine test passed in Unity and the weak-reference test passed on .NET. A .NET pass for a GC-sensitive test confirms behavior on the .NET runtime.
+
+When exact verdict parity matters, compare the per-case XML and the engine that issued each result. Reproduce timing-sensitive failures in a full Unity batch run with matching filters.
 
 ## Cached results and external inputs
 

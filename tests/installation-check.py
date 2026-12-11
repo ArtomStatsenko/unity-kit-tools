@@ -10,7 +10,7 @@ import tempfile
 
 with tempfile.TemporaryDirectory(prefix='kit-install-') as tmp:
     env = dict(os.environ, PYTHONUTF8='1')
-    for name in ('kit-test','kit-unity','kit-asm','kit-csproj','kit-wait','kit-sub'):
+    for name in ('kit','kit-test','kit-unity','kit-asm','kit-csproj','kit-wait','kit-sub'):
         # Prefer this interpreter's scripts directory, not an unrelated globally installed copy.
         path = Path(sysconfig.get_path('scripts')) / (name + ('.exe' if os.name == 'nt' else ''))
         assert path.is_file(), f'Install the package first: missing {path}'

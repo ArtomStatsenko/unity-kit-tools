@@ -23,6 +23,7 @@ with tempfile.TemporaryDirectory(prefix='kit-reader-cancel-') as tmp:
         + f'sys.path.insert(0,{str(ROOT/"bin")!r})\nimport kit_platform as p\nlock=Path({str(lock)!r})\n'
         + "lock.mkdir()\nprint('trigger-reader-error',flush=True)\n"
         + "try:\n    while not p.stop_requested(): time.sleep(.02)\nfinally:\n    lock.rmdir()\n",encoding='utf-8')
+    graph.EVENTS=True
     graph.HERE=graph.OUT=tmp
     graph.say=lambda line: (_ for _ in ()).throw(RuntimeError('reader failed')) if 'trigger-reader-error' in line else None
     spawned=[]

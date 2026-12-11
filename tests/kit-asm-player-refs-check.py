@@ -70,9 +70,9 @@ public class Subject {
     probe = asm["check_profile_removals"]
     assert probe(name, ["Unused"]) == ([], ["Unused"])
     player = profile(dags / "200P.dag", "UNITY_STANDALONE_OSX")
-    key = asm["fingerprint"]([name], profiles=True)
+    key = asm["input_snapshot"]([name], profiles=True)
     web = profile(dags / "300P.dag", "UNITY_WEBGL")
-    assert asm["fingerprint"]([name], profiles=True) != key
+    assert asm["input_snapshot"]([name], profiles=True) != key
     # The fallback overload still compiles if Specific disappears. Only the Player DLL changes.
     parts = asm["profile_parts"](str(web), name)
     without_specific = [line for line in parts[0] if parts[2].get(line) != "Specific"]

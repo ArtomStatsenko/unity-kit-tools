@@ -114,7 +114,7 @@ Suggested variants, from the same project root:
 | Learned mixed route, current execution | `kit-test --all --no-cache` |
 | Repeated normal run with verdict reuse | `kit-test --all` |
 
-The route comparisons above assume no active `.kit-test-ignore` entries. Save the ignore list with benchmark evidence: a nonempty list forces Unity unless `--net` is explicit and disables result-verdict reuse and routing learning. Direct `kit-unity` ignores this file, so apply equivalent selection explicitly before comparing counts or timings. An unchanged “ignore active” scope label alone does not establish that two runs used the same ignore entries.
+The route comparisons above assume no active `.kit-test-ignore` entries. Save the ignore list with benchmark evidence: assemblies containing excluded tests use Unity unless `--net` is explicit and bypass result-verdict reuse and routing learning. Direct `kit-unity` ignores this file, so apply equivalent selection explicitly before comparing counts or timings. An unchanged “ignore active” scope label alone does not establish that two runs used the same ignore entries.
 
 Direct `kit-unity` runs do not generate `kit-test`'s journal. Measure their wall time with the same external method for every variant and retain the wrapper's Unity/test durations. For a single comparison use `speedup = baseline_median / candidate_median` or `reduction_percent = 100 * (baseline_median - candidate_median) / baseline_median`, with nonzero baseline and explicit units.
 

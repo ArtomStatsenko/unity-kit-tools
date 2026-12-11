@@ -71,7 +71,7 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
     new = asm('Packages/com.example.embedded', 'New', ['B'], script=False)
     before = {path: path.read_bytes() for path in (a, b, c, empty, new, pkg)}
     preview = cli('normalize-refs', 'guid')
-    assert 'would normalize 4 references in 3 files' in preview, preview
+    assert 'would normalize 4 refs in 3 files' in preview, preview
     assert {p: p.read_bytes() for p in before} == before
     data = json.loads(cli('normalize-refs', 'guid', '--json'))
     assert data['schema_version'] == 1 and not data['applied'] and data['count'] == 4
@@ -79,32 +79,32 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
         {'old': 'B', 'new': f'GUID:{GUIDS["B"]}'}, {'old': 'B', 'new': f'GUID:{GUIDS["B"]}'}]
     assert {p: p.read_bytes() for p in before} == before
     result = cli('normalize-refs', 'guid', '--apply', '--base=main')
-    assert 'normalized 4 references in 3 files' in result, result
+    assert 'normalized 4 refs in 3 files' in result, result
     assert a.read_bytes() == original.replace(
         b'"references" : [ "B",', b'"references" : [ "GUID:' + GUIDS['B'].encode() + b'",').replace(
         GUIDS['Pkg'].encode() + b'", "B" ]', GUIDS['Pkg'].encode() + b'", "GUID:' + GUIDS['B'].encode() + b'" ]')
     assert c.read_bytes() == before[c] and pkg.read_bytes() == before[pkg]
     assert json.loads(new.read_text())['references'] == [f'GUID:{GUIDS["B"]}']
-    assert 'normalized 0 references in 0 files' in cli('normalize-refs', 'guid', '--apply')
+    assert 'normalized 0 refs in 0 files' in cli('normalize-refs', 'guid', '--apply')
     result = cli('normalize-refs', 'string', '--apply')
-    assert 'normalized 5 references in 3 files' in result, result
+    assert 'normalized 5 refs in 3 files' in result, result
     assert json.loads(a.read_bytes())['references'] == ['B', 'Pkg', 'B']
     assert c.read_bytes() == before[c] and pkg.read_bytes() == before[pkg]
-    assert 'normalized 0 references in 0 files' in cli('normalize-refs', 'string', '--apply')
+    assert 'normalized 0 refs in 0 files' in cli('normalize-refs', 'string', '--apply')
 
     # Nested assembly changes do not select the parent; an asmref source selects its target.
     git('reset', '--hard', 'main')
     new.unlink(); Path(str(new) + '.meta').unlink()
     write('Assets/A/Nested/Code.cs', 'class B { int changed; }')
-    assert 'would normalize 0 references in 0 files' in cli('normalize-refs', 'guid')
+    assert 'would normalize 0 refs in 0 files' in cli('normalize-refs', 'guid')
     write('Assets/Shared/Code.cs', 'class Shared { int changed; }')
-    assert 'would normalize 2 references in 1 file' in cli('normalize-refs', 'guid')
+    assert 'would normalize 2 refs in 1 file' in cli('normalize-refs', 'guid')
     git('reset', '--hard', 'main')
     Path('Assets/A/Code.cs').unlink()
-    assert 'would normalize 2 references in 1 file' in cli('normalize-refs', 'guid')
+    assert 'would normalize 2 refs in 1 file' in cli('normalize-refs', 'guid')
     git('reset', '--hard', 'main')
     git('mv', 'Assets/A/Code.cs', 'Assets/A/Nested/Moved.cs')
-    assert 'would normalize 2 references in 1 file' in cli('normalize-refs', 'guid')
+    assert 'would normalize 2 refs in 1 file' in cli('normalize-refs', 'guid')
 
     # Validate all selected files before writing even when earlier files are convertible.
     def blocked(ref, expected, *, meta=True):

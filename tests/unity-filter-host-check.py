@@ -2,6 +2,7 @@
 """Exercise kit-unity selection through NUnit's real suite inheritance and native ! veto filters."""
 import importlib.machinery
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -32,6 +33,13 @@ using NUnit.Framework.Interfaces;
 using NUnit.Framework.Internal;
 using NUnit.Framework.Internal.Filters;
 using System.Reflection;
+if (args[0] == "paired") {
+ var pairedRunner = new NUnitTestAssemblyRunner(new DefaultTestAssemblyBuilder());
+ pairedRunner.Load(Assembly.GetExecutingAssembly(), new Dictionary<string, object>());
+ var pairedResult = pairedRunner.Run(TestListener.NULL, new AndFilter(new FullNameFilter("^PairedFixtures[.]") { IsRegex=true }, LearnedFilter.Remaining()));
+ Console.WriteLine($"{pairedResult.PassCount},{pairedResult.FailCount},{pairedResult.SkipCount}");
+ return 0;
+}
 if (args[0] == "assembly") {
  var assembly = Assembly.GetExecutingAssembly().GetName().Name;
  foreach (var assemblyFilter in new ITestFilter[] { TestFilter.Empty, new AssemblyFilter(assembly), new NotFilter(new AssemblyFilter(assembly)), new NotFilter(new AssemblyFilter("Other")) }) {
@@ -78,6 +86,26 @@ namespace N {
 }
 """
 
+PROGRAM += r"""
+namespace PairedFixtures {
+ [Category("Integration")] public class Mixed {
+  [Test] public void Completed() => Assert.Fail("learned case ran again");
+  [Test] public void Needed() { }
+  [Test, Ignore("requires Unity")] public void Ignored() { }
+  [TestCase(1, TestName="Same"), TestCase(2, TestName="Same")]
+  public void Duplicate(int value) { }
+ }
+}
+namespace UnityEngine {
+ public static class JsonUtility {
+  public static T FromJson<T>(string text) => System.Text.Json.JsonSerializer.Deserialize<T>(text,
+      new System.Text.Json.JsonSerializerOptions { IncludeFields = true });
+ }
+}
+static class LearnedFilter {
+ public static ITestFilter Remaining() => new NotFilter(completedCases.Value);
+""" + unity.NET_CASE_FILTER + "}"
+
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     (root / 'Program.cs').write_text(PROGRAM, encoding='utf-8')
@@ -93,6 +121,12 @@ with tempfile.TemporaryDirectory() as directory:
     rows = check.stdout.strip().splitlines()
     assert check.returncode == 0 and len(rows) == 4, (check.stdout, check.stderr)
     assert rows[0] == rows[1] == rows[3] and rows[2] == '0,0,0', rows
+    completed = root / 'passed.json'
+    completed.write_text(json.dumps({"cases": ["filter\tPairedFixtures.Mixed." + name for name in ("Completed", "Same", "Ignored")]
+                                     + ["Other\tPairedFixtures.Mixed.Needed"]}))
+    check = subprocess.run(['dotnet', str(root / 'bin/Debug/net8.0/filter.dll'), 'paired'], capture_output=True, text=True,
+                           env=dict(os.environ, KIT_UNITY_COMPLETED_CASES=str(completed)))
+    assert check.returncode == 0 and check.stdout.strip() == '3,0,1', (check.stdout, check.stderr)
     bad = 'N.Fx.Bad("Example.Operator#unknown-type",1,10)'
     excluded = graph.ignore_pattern([bad, 'N.Fx.Bad("other",1,10)'])
     names = root / 'names.txt'

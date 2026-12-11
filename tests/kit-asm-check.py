@@ -96,6 +96,7 @@ for reference in ('-r:"C:/Unity/Editor/Data/Managed/UnityEngine/UnityEngine.Core
 expect("a project plugin is not an editor DLL", bool(prune.UNITY_DLL.match('-r:"Assets/Plugins/UnityEngine.Copy.dll"')), False)
 
 import tempfile
+from pathlib import Path
 with tempfile.TemporaryDirectory() as root:
     for rel in ("A.asmdef", "a.cs", "sub/b.cs", "nested/N.asmdef", "nested/n.cs", "nested/deep/d.cs"):
         os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
@@ -126,7 +127,7 @@ expect("two usings on one line: the one IDE0005 flags would take the other with 
 expect("an .asmdef whose reference value is also a define constraint is left alone",
        prune.strip_refs('{\n    "references": [\n        "FEATURE"\n    ],\n    "defineConstraints": [\n        "FEATURE"\n    ]\n}', {"FEATURE"}), None)
 expect("plurals", [prune.plural(1, "file"), prune.plural(2, "file"), prune.assemblies(1), prune.assemblies(3)],
-       ["1 file", "2 files", "1 assembly", "3 assemblies"])
+       ["1 file", "2 files", "1 asm", "3 asm"])
 
 with tempfile.TemporaryDirectory() as root:
     good, bad = os.path.join(root, "G.cs"), os.path.join(root, "B.cs")
@@ -307,7 +308,7 @@ with tempfile.TemporaryDirectory() as root, contextlib.chdir(root):
 
 real = (prune.load, prune.run_all)
 prune.load = lambda: ({"N.A": {"dir": "A", "d": {}}}, {})
-prune.run_all = lambda pool, fn, items, label, hit=None, hit_label="": [(False, "Unhandled exception: compiler crashed")]
+prune.run_all = lambda pool, fn, items, label, hit=None, hit_label="", **kwargs: [(False, "Unhandled exception: compiler crashed")]
 try:
     with contextlib.redirect_stdout(io.StringIO()):
         prune.verify_edits(["A/a.cs"])
@@ -408,15 +409,21 @@ with tempfile.TemporaryDirectory() as root, contextlib.chdir(root):
 
 with contextlib.redirect_stdout(io.StringIO()) as said:
     cache = {}
-    prune.cache_result(cache, "slot", {"key": "k1"}, "k1", "k2")
+    before = {"Assets/A.cs": 1, "Assets/B.cs": 2}
+    after = {"Assets/A.cs": 3, "Library/Bee/test.rsp": 4}
+    prune.cache_result(cache, "slot", {"key": "k1"}, before, after)
 expect("a result whose inputs changed during the run is not cached, and the run says so",
-       (cache, "changed during the run" in said.getvalue()), ({}, True))
+       (cache, said.getvalue().splitlines()), ({}, ["! 3 files changed (2 C#, 1 Library/Bee) · uncached · rerun"]))
+with contextlib.redirect_stdout(io.StringIO()) as said:
+    prune.cache_result(cache, "slot", {}, before, after, details=True)
+expect("details show each changed input once in path order", said.getvalue().splitlines()[1:],
+       ["    modified  Assets/A.cs", "    removed  Assets/B.cs", "    added  Library/Bee/test.rsp"])
 
 with tempfile.TemporaryDirectory() as root, contextlib.chdir(root):
     cache = {f"slot{n}": {"key": n} for n in range(prune.CACHE_SLOTS)}
     with contextlib.redirect_stdout(io.StringIO()):
-        prune.cache_result(cache, "slot0", {"key": "again"}, "k", "k")
-        prune.cache_result(cache, "new", {"key": "new"}, "k", "k")
+        prune.cache_result(cache, "slot0", {"key": "again"}, {}, {})
+        prune.cache_result(cache, "new", {"key": "new"}, {}, {})
     kept = json.load(open(prune.CACHE))
     expect("cache: the last CACHE_SLOTS slots, a slot written again counts as new, no temp file left",
            (len(kept), "slot0" in kept, "slot1" in kept, "new" in kept, os.listdir("Library")),
@@ -440,28 +447,28 @@ with tempfile.TemporaryDirectory() as root, contextlib.chdir(root):
     expect("missing: an untracked plugin, a git-ignored one and one named before its .meta are there; one in a folder Unity skips (~) is not",
            prune.missing_refs(info, guid), {"N.A": ["GUID:s1"]})
     prune.DAG = root
-    before = prune.fingerprint([])
+    before = prune.input_snapshot([])
     open("Assets/Game/A/N.A.asmdef.meta", "w").write("guid: a2 ")
-    after_meta = prune.fingerprint([])
+    after_meta = prune.input_snapshot([])
     open(".gitignore", "a").write("Assets/Game/A/Gen.cs\n")
     open("Assets/Game/A/Gen.cs", "w").write("class G { }")
-    after_ignored = prune.fingerprint([])
+    after_ignored = prune.input_snapshot([])
     os.makedirs("Packages/P")
     open("Packages/P/P.asmdef", "w").write('{"name": "Embedded.P"}')
     expect("fingerprint: a changed .meta, a git-ignored script and an embedded package's asmdef each change the key",
-           len({before, after_meta, after_ignored, prune.fingerprint([])}), 4)
+           len({prune.cache_key([], snapshot) for snapshot in (before, after_meta, after_ignored, prune.input_snapshot([]))}), 4)
     open("Assets/Plugins/P/P.dll", "w").write("v1")
-    with_dll = prune.fingerprint([])
+    with_dll = prune.input_snapshot([])
     open("Assets/Plugins/P/P.dll", "w").write("v2, longer")
-    expect("fingerprint: a plugin DLL replaced changes the key", prune.fingerprint([]) != with_dll, True)
+    expect("fingerprint: a plugin DLL replaced changes the key", prune.input_snapshot([]) != with_dll, True)
     for rel in ("Assets/Plugins/P/P.dll", "Packages/P/P.dll"):
         with open(rel, "wb") as stream: stream.write(b"aa")
-        before_hash, before_fingerprint = prune.file_sha(rel), prune.fingerprint([])
+        before_hash, before_fingerprint = prune.file_sha(rel), prune.input_snapshot([])
         stat = os.stat(rel)
         with open(rel, "wb") as stream: stream.write(b"bb")
         os.utime(rel, ns=(stat.st_atime_ns, stat.st_mtime_ns))
         expect("same-size same-mtime replacement changes hash and fingerprint",
-               (prune.file_sha(rel) != before_hash, prune.fingerprint([]) != before_fingerprint), (True, True))
+               (prune.file_sha(rel) != before_hash, prune.input_snapshot([]) != before_fingerprint), (True, True))
     os.makedirs("Assets/Shared")
     open("Assets/Shared/Shared.asmref", "w").write('{"reference": "GUID:a2"}')
     open("Assets/Shared/S.cs", "w").write("class S { }")
@@ -492,7 +499,7 @@ with tempfile.TemporaryDirectory() as root, contextlib.chdir(root):
         prune.apply_usings({"A/a.cs": [2]})
     real = (prune.load, prune.run_all)
     prune.load = lambda: ({"N.A": {"dir": "A", "d": {}}}, {})
-    prune.run_all = lambda pool, fn, items, label, hit=None, hit_label="": [(False, "A/a.cs(3,11): error CS0246: no Foo")]
+    prune.run_all = lambda pool, fn, items, label, hit=None, hit_label="", **kwargs: [(False, "A/a.cs(3,11): error CS0246: no Foo")]
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             prune.verify_edits(["A/a.cs"])
@@ -503,7 +510,7 @@ with tempfile.TemporaryDirectory() as root, contextlib.chdir(root):
                (b"\xef\xbb\xbfusing System;\nusing Foo;\nclass A { }\n", True))
     with contextlib.redirect_stdout(io.StringIO()):
         prune.apply_usings({"A/a.cs": [2]})
-    prune.run_all = lambda pool, fn, items, label, hit=None, hit_label="": [(None, "")]
+    prune.run_all = lambda pool, fn, items, label, hit=None, hit_label="", **kwargs: [(None, "")]
     with contextlib.redirect_stdout(io.StringIO()):
         verified = prune.verify_edits(["A/a.cs"])
     expect("verify: an assembly with no rsp to check the edit with gets the file back",
@@ -518,7 +525,7 @@ with tempfile.TemporaryDirectory() as root, contextlib.chdir(root):
         open(rel, "w").write(text)
     prune.OURS.clear(); prune.OURS.update({"N.L": "L", "N.P": "P"})
     real = (prune.run_all, prune.unused_usings)
-    prune.run_all = lambda pool, fn, items, label, hit=None, hit_label="": [fn(item) for item in items]
+    prune.run_all = lambda pool, fn, items, label, hit=None, hit_label="", **kwargs: [fn(item) for item in items]
     prune.unused_usings = lambda name, csc, analyzers: (True, [(prune.OURS[name] + "/x.cs", 1)], [])
     found, skipped = prune.scan_usings(["N.L", "N.P"], None, [])
     expect("usings: an assembly with #line is not checked, the others are",
@@ -681,6 +688,27 @@ with tempfile.TemporaryDirectory() as root:
     expect("template: the mirror with this checkout's packages; with none, the main worktree as before",
            tuple(os.path.normcase(os.path.realpath(path)) for path in (picked, fallback)),
            tuple(os.path.normcase(os.path.realpath(path)) for path in (mirror, main)))
+
+# A mirror-local assembly-first Unity filter has the same references as its built-in package.
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory).resolve()
+    package = root / 'Logs' / ('kit-test-framework-' + 'a' * 20)
+    package.mkdir(parents=True)
+    (root / 'Logs/.kit-unity-mirror').touch()
+    (root / 'Packages').mkdir()
+    (package / 'package.json').write_text('{"version":"1.6.0"}')
+    (package / 'Runner.asmdef').write_text('{"name":"Runner"}')
+    key = 'com.unity.test-framework'
+    expected = {'dependencies': {key: {'source': 'builtin', 'version': '1.6.0'}, 'other': '1'}}
+    actual = {'dependencies': {key: {'source': 'local', 'version': 'file:' + package.as_posix()}, 'other': '1'}}
+    lock = root / 'Packages/packages-lock.json'
+    lock.write_text(json.dumps(actual))
+    assert prune.same_package_file(root, 'Packages/packages-lock.json', json.dumps(expected).encode())
+    with patch.object(prune, 'template_root', return_value=str(root)):
+        assert str(package / 'Runner.asmdef') in prune.package_asmdefs('*.asmdef')
+    actual['dependencies']['other'] = '2'
+    lock.write_text(json.dumps(actual))
+    assert not prune.same_package_file(root, 'Packages/packages-lock.json', json.dumps(expected).encode())
 
 # Compiler discovery uses the native editor Data/ directory, including custom install locations.
 with tempfile.TemporaryDirectory() as root, contextlib.chdir(root):

@@ -19,6 +19,7 @@ from xml.sax.saxutils import escape, unescape
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import kit_help
+from kit_progress import phase_line
 import kit_platform as platform
 
 COMPILE = re.compile(r'^[ \t]*<Compile Include="([^"]+)" />\r?\n', re.M)
@@ -155,14 +156,15 @@ def main(args):
         elif added or removed:
             changed += 1
             if not as_json:
-                print(f"  {name}  +{len(added)} −{len(removed)}")
+                print(phase_line(name, f"+{len(added)} −{len(removed)}"))
     if as_json:
         print(json.dumps({"schema_version": 1, "tool": "kit-csproj", "action": "preview", "exit_code": int(bool(skipped)), "projects": projects}, ensure_ascii=True))
     else:
         for line in skipped:
-            print(line)
-        print(f"{'!' if skipped else '✓'} {changed} csproj {'would be updated' if dry_run else 'updated'}, {len(names) - changed - len(skipped)} up to date"
-              + (f", {len(skipped)} skipped" if skipped else ""))
+            print(phase_line("Skip project", line.strip(), "!"))
+        print(phase_line("Preview projects" if dry_run else "Sync projects",
+              f"{changed} {'would update' if dry_run else 'updated'} · {len(names) - changed - len(skipped)} up to date"
+              + (f" · {len(skipped)} skipped" if skipped else ""), "!" if skipped else "✓"))
     return 1 if skipped else 0
 
 

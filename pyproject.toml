@@ -15,6 +15,7 @@ dependencies = ["psutil>=5.9,<8"]
 Repository = "https://github.com/ArtomStatsenko/unity-kit-tools"
 
 [project.scripts]
+kit = "kit_tools.launcher:menu"
 kit-test = "kit_tools.launcher:test"
 kit-unity = "kit_tools.launcher:unity"
 kit-asm = "kit_tools.launcher:assembly"
@@ -27,7 +28,7 @@ packages = ["kit_tools"]
 package-dir = {kit_tools = "bin"}
 
 [tool.setuptools.package-data]
-kit_tools = ["RequiredUsings.cs", "kit-test", "kit-unity", "kit-asm", "kit-csproj", "kit-wait", "kit-sub"]
+kit_tools = ["RequiredUsings.cs", "kit", "kit-test", "kit-unity", "kit-asm", "kit-csproj", "kit-wait", "kit-sub"]
 
 [tool.setuptools.data-files]
 "share/zsh/site-functions" = ["completions/_kit_tools"]

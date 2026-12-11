@@ -4,6 +4,8 @@ Run project commands from the Unity project's root. Use `-h` / `--help` for grou
 
 For JSON discovery, runs, status, failure reports and edit previews, see the [agent workflow](agents.md).
 
+Terminal runs show a status symbol, the operation, and its outcome. Test and compilation runs end with a verdict and total elapsed time. Use `--details` with `kit-test`, `kit-asm check`, `kit-unity` runs, or `kit-wait` for diagnostics. Set `NO_COLOR` for plain terminal output.
+
 ## Help and colors
 
 All six commands accept `-h`, `--help`, and `--help-all`. Help is available without a Unity project or editor and exits 0 before command execution; it does not edit files, acquire mirrors, run tests, or change the run board.
@@ -30,9 +32,12 @@ For `kit-sub`, put help flags before `FILE`; after `FILE`, `-h` and `--help` can
 
 Runs EditMode tests with learned routing between the .NET host and Unity. The default scope is the test assemblies affected by the branch's changed code/assets; `--base REF` selects the comparison base explicitly.
 
+Use `kit-test --details` for per-assembly diagnostics, Unity log paths and the complete list of failed tests. The terminal shows live progress and a measured result for each completed stage. Each Unity run keeps its child output in `Library/kit-test/unity-<wave>/kit-unity.log`. The final `Total` line reports elapsed time across concurrent runners.
+
 ```text
 kit-test --plan
 kit-test
+kit-test affected --base origin/develop
 kit-test --all
 kit-test ExampleTests
 kit-test -n Company.Product.Tests
@@ -46,6 +51,7 @@ Names are regular expressions against full test names. Names and `-n` namespaces
 | Option or command | Behavior |
 | --- | --- |
 | `--plan` | Print routing, cached assemblies, and planned Unity runs; execute no tests. |
+| `affected` | Run EditMode tests in assemblies touched by the same Git diff as `kit-asm check` and their direct or transitive dependents. Asset changes do not expand the selection. |
 | `--all` | Full known EditMode scope rather than the branch scope. |
 | `--failed` | Rerun outstanding failures from the last run, using normal routing. |
 | `--report [name …]` | Show recorded failures, stacks, and compile errors without running. |
@@ -56,6 +62,8 @@ Names are regular expressions against full test names. Names and `-n` namespaces
 | `status` / `kill` | Inspect or stop this checkout's run. |
 
 A fixture goes to .NET after compatible Unity/.NET listing and two clean .NET runs have established it. A new passing method in such a fixture can be provisional until the next `--all` or `--unity` confirmation. Failures or fixtures without the qualifying streak go to Unity in a normal run.
+
+Fixtures with `[UnityTest]` run in Unity, including fixtures previously learned as .NET-compatible. With `--net`, the host lists `[UnityTest]` cases in the Unity tail.
 
 ### Persistent test exclusions
 
@@ -98,11 +106,15 @@ Company.Tests.LegacyTests
 
 Commit the file to share the exclusions with the team. Names are literal and case-sensitive (regex and glob patterns are not supported), with a `.` or `(` boundary: `LegacyTests` does not match `LegacyTestsOther`. Use the exact full name printed by the runner for a parameterized case. Blank lines and whole-line `#` comments are ignored; UTF-8 with or without a BOM is accepted. Semicolons and control characters are rejected. Remove an exact entry with `kit-test ignore --remove FULL_NAME` or edit its line directly to restore those tests, provided no other ignore entry still covers them. A missing or comment-only file keeps the usual behavior.
 
-An active list applies after scope selection, including `--failed`, `--unity`, and `--net`; it never expands the requested scope. The run/plan labels show that ignores are active. To keep partial results out of whole-suite learning and verdicts, these runs use Unity for selected assemblies, or .NET when `--net` is explicit, and neither reuse nor update result verdicts; routing learning is disabled. Compilation and Unity import caches remain available. `--plan` runs nothing; if exclusions leave no matching tests, an actual run exits 4. A direct `kit-unity` invocation does not read this file. `--report` reads the recorded results without applying a newly edited ignore list. The existing restriction on combining explicit `--unity` with names, `--failed`, or `--net` still applies.
+An active list applies after scope selection, including `--failed`, `--unity`, and `--net`; it never expands the requested scope. Run and plan labels identify the assemblies with exclusions. Those assemblies run in Unity, or on .NET with `--net`, without reusing or updating result verdicts or learning from partial fixtures. Other assemblies retain normal routing, learning and result caching. Compilation and Unity import caches remain available. `--plan` runs nothing; if exclusions leave no matching tests, an actual run exits 4. A direct `kit-unity` invocation does not read this file. `--report` reads the recorded results without applying a newly edited ignore list. The existing restriction on combining explicit `--unity` with names, `--failed`, or `--net` still applies.
+
+For compatible built-in Unity Test Framework versions, the disposable mirror uses a local copy that checks the assembly before applying name filters. For filtered EditMode runs targeting named assemblies, compatible versions discover tests in those assemblies and their dependents. Unity applies its normal category and name filters to the discovered tests. Unity may reimport the package on first use. Projects with a custom or unsupported test framework use their original package.
 
 For one parameterized case, copy the full name from the engine that will execute it; Unity and .NET can format arguments differently. Use the method name without arguments to exclude every case in both engines. Excluded tests do not appear in executed/skipped counts and are not validated by a successful run.
 
 ### Routing and result caches
+
+When no imported Bee template is available, a Unity-enabled run imports the project and executes tests in its disposable mirror. For a name selection spanning multiple assemblies that need Unity, the runner can send one assembly list with the name filter and exclusions to a single editor. Two matching passes on .NET and in Unity establish a route for an individual case in a mixed assembly. Two clean comparisons where an exact case fails on .NET and passes in Unity route it directly to Unity. On later mixed runs, the editor and .NET start in parallel. The .NET host discovers Unity-owned cases without executing them. A compatible editor skips learned .NET cases in the first wave. If one fails or produces no fresh .NET pass, Unity confirms it in a follow-up. Changed sources trigger learning again. `--no-cache` executes tests again and retains the mirror's Unity import cache.
 
 With no active ignore entries, the normal routing and verdict reuse described below apply.
 
@@ -160,7 +172,7 @@ kit-unity kill
 
 `report [platform] [name …]` shows the recorded failures with messages and stacks. `log [platform]` prints the log path; `log --errors` prints compile errors. `status --wait` waits for this checkout's run and returns its summary and exit code. `kill --all` targets recorded runs across the project's pool, rather than just this checkout.
 
-Progress comes from ordinary Unity log lines and previous scope timings. It is an estimate of phase/time, not a live per-test completion count. Progress lines appear on phase changes and once a minute in terminals and redirected logs. Use `-q` to suppress them.
+The live terminal indicator follows phases from the Unity log and clears when the run finishes. Use `-q` to hide it. The final `Total` line shows elapsed time.
 
 | Code | Meaning |
 | --- | --- |
@@ -190,7 +202,7 @@ kit-asm engine
 kit-asm core
 ```
 
-`check` and `fix` target the branch's affected code. `compile` also checks assemblies that depend on the changed ones. `refs`, `usings`, `engine`, and `core` inspect the full project unless narrowed by names/options. An interactive `check` with findings asks `Apply fixes? [y/N]`. Press `y` to apply immediately, or `n` or Enter to keep the preview. JSON, redirected input/output and CI runs only report findings. A later `fix` reuses a matching check result, rechecks references in assemblies whose imports it edits, and compiles the changes. For conditional imports, `check` and `fix` compare the syntax of each import’s scope across symbol combinations. They keep the import if its scope changes while it is active or the file tests more than five distinct symbols. For assemblies that can run in a Player, conditional declarations in another source file require a Player profile to verify an import removal. Each available Player profile must preserve the compiled DLL, documentation and diagnostics. Rollback preserves files changed by another writer and reports their paths. All nine assembly commands accept `--json`. A partial `compile` with missing compiler response files returns code 1. Use exact assembly names, or an unambiguous dotted suffix; an ambiguous short name must be expanded.
+`check` and `fix` target the branch's affected code. `compile` also checks assemblies that depend on the changed ones. `refs`, `usings`, `engine`, and `core` inspect the full project unless narrowed by names/options. `check` and `fix` summarize imports and references kept for conditional code. Add `--details` for compiler versions, the thread count, imports by file, and references by assembly. If inputs change during the run, the warning counts files by type. With `--details`, it lists each affected path as added, modified, or removed. `check` shows elapsed time once at the end, including time spent on confirmation and any fixes. An interactive `check` with findings asks `Apply fixes? [y/N]`. Press `y` to apply immediately, or `n` or Enter to keep the preview. JSON, redirected input/output and CI runs only report findings. A later `fix` reuses a matching check result, rechecks references in assemblies whose imports it edits, and compiles the changes. For conditional imports, `check` and `fix` compare the syntax of each import’s scope across symbol combinations. They keep the import if its scope changes while it is active or the file tests more than five distinct symbols. For assemblies that can run in a Player, conditional declarations in another source file require a Player profile to verify an import removal. Each available Player profile must preserve the compiled DLL, documentation and diagnostics. Rollback preserves files changed by another writer and reports their paths. All nine assembly commands accept `--json`. A partial `compile` with missing compiler response files returns code 1. Use exact assembly names, or an unambiguous dotted suffix; an ambiguous short name must be expanded.
 
 `normalize-refs string|guid` normalizes outgoing `references` in branch-touched `.asmdef` files. It uses the same base selection as `check` (`--base REF` or `KIT_BASE`) and includes committed, uncommitted, and untracked changes. Owners of changed `.cs`, `.asmdef`/`.meta`, and `.asmref`/`.meta` files are selected, including assemblies without scripts. Unrelated assemblies and inbound references are outside this scope.
 
@@ -269,6 +281,6 @@ Default mirrors live at `~/UnityTests.noindex/<main-checkout>.tests`, with sibli
 
 `Library/kit-test/` contains this checkout's .NET build, result XML, logs, and last-failure records. `~/.cache/kit-test/<project-key>/` contains shared learning state, verdicts, and `runs.jsonl`. `~/.cache/kit-asm/ref` contains reference-build cache entries. Mirror logs/results live under each mirror's `Logs/` directory. These files can include source paths, test names, failure messages, and branch names.
 
-`KIT_CACHE_DIR` overrides the shared cache root (default `~/.cache`); the tools create `kit-test/` and `kit-asm/` beneath it. Use a fresh root for isolated validation or benchmarks without changing another checkout's learned state.
+`KIT_CACHE_DIR` overrides the shared cache root (default `~/.cache`); the tools create `kit-test/`, `kit-asm/` and `kit-unity/` beneath it. On POSIX, `kit-unity` can reuse the mirror-selection Git tree when the index, paths and file metadata (including change time) match. Mirror synchronization still checks ignored project files. Use a fresh root for isolated validation or benchmarks without changing another checkout's learned state.
 
 Learned routing, catalogs, and verdict state are isolated beneath each project key. The key hashes the canonical main checkout path, so Git worktrees share state while unrelated repositories do not. Old global learned state is not imported.

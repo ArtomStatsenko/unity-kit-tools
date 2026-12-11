@@ -177,6 +177,7 @@ with tempfile.TemporaryDirectory() as root, contextlib.chdir(root):
     expect("cache key: a .cs file in the chain changes it", changed(**{"a/A.cs": "9"})["T"] != base["T"], True)
     expect("cache key: a csc.rsp of a dependency changes it", changed(**{"a/csc.rsp": "9"})["T"] != base["T"], True)
     expect("cache key: Packages/ changes it", changed(**{"Packages/manifest.json": "9"})["T"] != base["T"], True)
+    expect("other assemblies keep cache keys when project ignores change", changed(**{".kit-test-ignore": "9"}), base)
     docs = changed(**{"Docs/schema.json": "9"})
     expect("cache key: a file outside the chain changes it only where the chain reads files", (docs["T"] != base["T"], docs["M"] != base["M"]), (False, True))
     hook = changed(**{"Assets/Editor/Hook.cs": "9"})
@@ -490,6 +491,12 @@ with tempfile.TemporaryDirectory() as root, contextlib.chdir(root):
     tests, pattern, *_ = graph.scope(["-n", "N.Deep"], info, {})
     expect("-n: a namespace and the nested ones, as kit-unity -n; not one that only starts the same",
            (tests, bool(re.search(pattern, "N.Deep.FooTests.Bar")), bool(re.search(pattern, "N.DeepX.FooTests.Bar"))), (["T"], True, False))
+    with open("t/FooTests.cs", "w") as source:
+        source.write("namespace Outer { namespace Inner {\nclass Nested {\n[Test] public void Run() { }\n} } }")
+    expect("namespace prefilter keeps nested namespace declarations", graph.scope(["-n", "Outer.Inner"], info, {})[0], ["T"])
+    expect("mixed selectors keep arbitrary regex matches", graph.scope(["-n", "Absent", "Nested.Run"], info, {})[0], ["T"])
+    expect("namespace prefilter keeps catalog-only names",
+           graph.scope(["-n", "Generated"], info, {"G": {"asm": "U", "tests": ["Generated.Case"]}})[0], ["U"])
     graph.edit_mode_tests = edit_mode_tests
 
 import json
@@ -617,7 +624,7 @@ def source(cls):
 # the real unity_run calls. deps: {assembly: the assemblies of ours it references}; .NET does not compile
 # one with no rsp (as compile_node), nor run a batch that needs it.
 def run_main(argv, sources, rsp, catalog={}, verdicts={}, red={}, branch=None, unity=None, deps={}, changed=(), unity_only={},
-             fixtures=None, keep=None, net_lists={}, crash=(), dotnet_only=(), more={}, canary=(), unity_red={}, last_failed=None, mirrors=1, ignore=None):
+             fixtures=None, keep=None, net_lists={}, crash=(), dotnet_only=(), more={}, canary=(), unity_red={}, last_failed=None, mirrors=1, ignore=None, cold=False, packages=None):
     saved = {name: getattr(graph, name) for name in ("swapouts", "pressure", "file_shas", "cache_keys", "host", "run_graph", "unity_run", "pool_size",
                                                      "free_mirrors", "HERE")}
     hook, graph.threading.excepthook = graph.threading.excepthook, lambda args: None  # a stand-in that throws, quietly
@@ -651,9 +658,21 @@ def run_main(argv, sources, rsp, catalog={}, verdicts={}, red={}, branch=None, u
                   open(f"{graph.CACHE}/state.json", "w"))
         json.dump(verdicts, open(f"{graph.CACHE}/verdicts.json", "w"))
         graph.prune.REPO = graph.prune.BASE = root
-        graph.prune.setup, graph.prune.load, graph.prune.foreign_asmdefs = lambda **kwargs: None, lambda: (info, {}), lambda: {}
+        package_defs = []
+        for name, text in (packages or {}).items():
+            folder = Path(root, "packages", name)
+            folder.mkdir(parents=True)
+            (folder / "Tests.cs").write_text(text, encoding="utf-8")
+            (folder / f"{name}.asmdef").write_text(json.dumps({"name": name, "includePlatforms": ["Editor"]}), encoding="utf-8")
+            package_defs.append((None, name, str(folder)))
+        graph.prune.setup, graph.prune.load, graph.prune.foreign_asmdefs = lambda **kwargs: None, lambda: (info, {}), lambda: package_defs
+        if cold:
+            graph.prune.DAG = graph.prune.BASE = None
+            def cold_setup(refresh, allow_missing_template):
+                assert allow_missing_template, "a named cold run must import only in the mirror"
+            graph.prune.setup = cold_setup
         def file_shas():
-            assert not graph.EXCLUDED, "an ignored test run indexed the checkout for unused verdicts"
+            assert set(info) - set(graph.RUN.get("filtered_assemblies", ())), "no cacheable assemblies to index"
             return {}
 
         graph.swapouts, graph.pressure, graph.file_shas, graph.host = lambda: 0, lambda: (1, 50), file_shas, lambda test: "host.dll"
@@ -669,9 +688,12 @@ def run_main(argv, sources, rsp, catalog={}, verdicts={}, red={}, branch=None, u
             failed = {node: ["no rsp"] for node in nodes if node not in rsp}
             batches = [batch for batch, need in batches.items() if not need & failed.keys()]
             ran.extend(batch[5:] for batch in batches)
-            listed = {batch[5:]: [(test, fixture) for test, fixture in cases[batch[5:]] if not graph.EXCLUDED or re.search(pattern, test)] for batch in batches}
+            listed = {batch[5:]: [(test, fixture) for test, fixture in cases[batch[5:]] if not graph.EXCLUDED or not pattern or re.search(pattern, test)] for batch in batches}
             def batch(name, tests):  # a held fixture is listed, not run; crash as a dict names the test in flight (None: none)
-                outcome = {test: red.get(test, "Passed") for test, _ in tests if not graph.held_by(test, graph.HELD.get(name, []))}
+                outcome = {test: red.get(test, "Passed") for test, _ in tests if not graph.held_by(test, graph.HELD.get(name, []))
+                           and test not in graph.RUN.get("native_cases", {}).get(name, ())}
+                if keep is not None:
+                    keep.setdefault("net_executed", {})[name] = set(outcome)
                 said = {}
                 if isinstance(crash, dict) and crash.get(name):
                     outcome[crash[name]], said[crash[name]] = "Failed", "crashed the process: boom"
@@ -681,7 +703,7 @@ def run_main(argv, sources, rsp, catalog={}, verdicts={}, red={}, branch=None, u
         # stands in for unity_run: its codes as unity_run gives them (0 for a pick that matched nothing). A test of how
         # unity_run reads kit-unity passes `unity` a fake kit-unity, which ends as its report() does: 0 all passed,
         # 2 a test failed, 3 results unreadable, 4 a pick that matched nothing
-        def unity_run(args, label):
+        def unity_run(args, label, selection=None):
             if args[0] == "--names":
                 with open(args[1]) as names_file:
                     names = names_file.read().split()
@@ -693,7 +715,10 @@ def run_main(argv, sources, rsp, catalog={}, verdicts={}, red={}, branch=None, u
                 names = [test for test, (assembly, _) in known.items() if (assembly in selected) != complement]
             else:
                 names = [test for test in known if re.search(args[0], test)]
-            if graph.EXCLUDED:
+            if selection is not None:
+                completed = set(graph.RUN.get("selection_net_cases", ()))
+                names = [test for test in names if (not selection or re.search(selection, test)) and known[test][0] + "\t" + test not in completed]
+            if graph.unity_exclusions(args, label):
                 names = [test for test in names if re.search(graph.excluding(graph.RUN["test_filter"] or None, graph.EXCLUDED), test)]
             calls.append((" ".join(args[:2]) if args[0] == "-a" else args[0], names))  # the regex, --names or -a NAMES, and the names it ran
             found = {test: (unity_red.get(test, red.get(test, "Passed")), *known[test], 1.0, 1) for test in names if test in known}
@@ -737,6 +762,100 @@ for args_, catalog_, verdicts_, ignore_, expected in [
     expect("JSON plan route mode", plan["assemblies"][0]["routes"][0]["mode"], expected[2])
     expect("JSON plan exclusions", plan["exclusions"], ["N.ATests.T"] if ignore_ else [])
 
+# The same name selection and exclusions apply to every assembly in a combined editor run.
+for cold in (True, False):
+    sources = {"A": source("ATests") + source("IgnoredTests"), "B": source("BTests") + source("OtherTests")}
+    selector = r"^N\.(?:ATests|BTests|IgnoredTests)\."
+    args = [selector, "--no-cache"]
+    code, ran, calls, _ = run_main(args, sources, [] if cold else ["A", "B"], cold=cold, ignore="N.IgnoredTests")
+    expect("single mirror discovery (cold=%s)" % cold, (code, ran, calls),
+           (0, [] if cold else ["B"], [("-a A,B", ["N.ATests.T", "N.BTests.T"])]))
+    _, _, _, out = run_main([*args, "--plan", "--json"], sources, [] if cold else ["A", "B"], cold=cold, ignore="N.IgnoredTests")
+    expect("plan groups the two assemblies under the name filter", json.loads(out)["unity_runs"],
+           [{"index": 1, "groups": [{"mode": "selection", "fixtures": ["A", "B"], "tests": []}]}])
+
+sources = {"A": source("ATests") + source("IgnoredTests"), "B": source("BTests"), "C": source("CTests")}
+trusted = {"N.CTests": {"asm": "C", "tests": ["N.CTests.T"]}}
+code, ran, calls, out = run_main(["-n", "N", "--no-cache"], sources, list(sources), trusted, ignore="N.IgnoredTests")
+expect("a trusted assembly stays on .NET while the other two share the editor",
+       (code, ran, calls, "1 passed on .NET" in out), (0, ["B", "C"], [("-a A,B", ["N.ATests.T", "N.BTests.T"])], True))
+
+# A learned fixture can contain a coroutine even though its old .NET verdict was green.
+coroutine = "N.CoroutineTests.T"
+plain = "N.PlainTests.T"
+sources = {"A": source("CoroutineTests").replace("[Test]", "[UnityEngine.TestTools.UnityTestAttribute]") + source("PlainTests")}
+catalog = {"N.CoroutineTests": {"asm": "A", "tests": [coroutine]}, "N.PlainTests": {"asm": "A", "tests": [plain]}}
+recorded = {}
+code, _, calls, out = run_main(["--all", "--no-cache"], sources, ["A"], catalog, keep=recorded,
+                               unity_red={coroutine: "Failed"})
+expect("a previously green UnityTest goes straight to Unity and its failure wins",
+       (code, calls[0][1] if calls else [], recorded["net_executed"].get("A", set()), "1 passed on .NET" in out),
+       (2, [coroutine], {plain}, True))
+code, _, calls, _ = run_main(["--all", "--no-cache"], {"A": source("HiddenTests")}, ["A"],
+                             {"N.HiddenTests": {"asm": "A", "tests": ["N.HiddenTests.T"]}},
+                             red={"N.HiddenTests.T": "UnityRequired"}, unity_red={"N.HiddenTests.T": "Failed"})
+expect("a UnityTest discovered in .NET metadata still has to get a verdict from Unity",
+       (code, calls[0][1] if calls else []), (2, ["N.HiddenTests.T"]))
+
+# A fixture can contain both ordinary C# cases and cases that use the engine.
+mixed = source("MixedTests").replace("public void T() { }", "public void Pure() { }\n        [Test] public void Engine() { }")
+sources = {"A": source("ATests") + source("IgnoredTests"), "B": mixed}
+args = ["-n", "N", "--no-cache"]
+pure, engine = "N.MixedTests.Pure", "N.MixedTests.Engine"
+saved = {}
+def mixed_run(red):
+    kwargs = {"more": saved.get("state", {}), "keep": saved, "red": red, "unity_red": {engine: "Passed", pure: "Passed"},
+              "ignore": "N.IgnoredTests", "fixtures": {}}
+    return run_main(args, sources, list(sources), **kwargs)
+
+for attempt in range(2):
+    code, _, calls, _ = mixed_run({engine: "Failed"})
+    expect("both training runs compare both engines", (code, set(calls[0][1])), (0, {"N.ATests.T", pure, engine}))
+with patch.object(graph, "say", print):
+    code, _, calls, out = mixed_run({engine: "Failed"})
+expect("learned pure sibling runs only on .NET", (code, calls, "1 passed on .NET" in out),
+       (0, [("-a A,B", ["N.ATests.T", engine])], True))
+expect("the Unity-owned sibling stayed out of .NET and keeps its route",
+       (saved["net_executed"]["B"], saved["state"]["paired_passes"]["B"]["tests"][engine]), ({pure}, -2))
+code, _, _, out = run_main(args, sources, list(sources), more=saved["state"], dotnet_only={engine},
+                           ignore="N.IgnoredTests", red={engine: "Failed"})
+expect("a Unity-owned case missing from the editor XML cannot pass", (code, "1 lost" in out), (2, True))
+net_only_result = {}
+code, _, _, _ = run_main(["--all", "--net", "--no-cache"], sources, list(sources), more=saved["state"],
+                          keep=net_only_result, red={engine: "Failed"})
+expect("explicit .NET execution bypasses the learned Unity route",
+       (code, net_only_result["net_executed"]["B"]), (2, {pure, engine}))
+args = ["--all", "--no-cache"]
+code, _, calls, out = mixed_run({engine: "Failed"})
+expect("full scope also splits the fixture", (code, calls, "1 passed on .NET" in out),
+       (0, [("-a A,B", ["N.ATests.T", engine])], True))
+expect("a full Unity pass retains the case owned by .NET in the catalog",
+       set(saved["state"]["catalog"]["N.MixedTests"]["tests"]), {pure, engine})
+code, _, calls, _ = mixed_run({engine: "Failed", pure: "Failed"})
+expect("a newly failing .NET case receives a fresh Unity confirmation",
+       (code, sorted(sorted(names) for _, names in calls)), (0, sorted([sorted(["N.ATests.T", engine]), [pure]])))
+expect("a fresh failure clears the case's trust", saved["state"].get("paired_passes", {}).get("B", {}).get("tests", {}).get(pure, 0) >= 2, False)
+
+code, ran, calls, _ = run_main(["--all", "--no-cache"], {"A": None}, [], cold=True,
+                               unity_only={"N.Package.M": ("Package.Tests", "N.Package")})
+expect("cold full discovery includes unknown package assemblies in the first editor",
+       (code, ran, calls), (0, [], [("--all", ["N.ATests.T", "N.Package.M"])]))
+code, _, calls, out = run_main(["--all", "--no-cache"], {"A": None}, ["A", "Package.Tests", "Package.Templates"],
+                              {"N.ATests": {"asm": "A", "tests": ["N.ATests.T"]}},
+                              packages={"Package.Tests": source("Package").replace("void T", "void M"),
+                                        "Package.Templates": 'class Templates { const string Example = "[Test] public void T()"; }'},
+                              unity_only={"N.Package.M": ("Package.Tests", "N.Package")})
+expect("warm full discovery takes uncatalogued package EditMode tests into Unity",
+       (code, calls, "2 tests" in out), (0, [("-a Package.Tests", ["N.Package.M"])], True))
+code, _, calls, out = run_main(["--all", "--no-cache"], {"A": None}, ["A", "Package.Tests"],
+                              {"N.ATests": {"asm": "A", "tests": ["N.ATests.T"]}},
+                              packages={"Package.Tests": source("Package").replace("void T", "void M")},
+                              unity_only={"N.Package.M": ("Package.Tests", "N.Package")}, ignore="N.Package.M")
+expect("package discovery applies project exclusions before Unity runs the uncatalogued case",
+       (code, calls, "1 test" in out), (0, [("-a Package.Tests", [])], True))
+code, ran, calls, _ = run_main(["--no-cache"], {"A": None, "B": None}, [], cold=True, branch={"B"})
+expect("cold branch selection imports and tests the changed assembly in the mirror",
+       (code, ran, calls), (0, [], [("-a B", ["N.BTests.T"])]))
 catalog_ = {"N.ATests": {"asm": "A", "tests": ["N.ATests.T"], "sec": 120},
             "N.Foreign": {"asm": "Assembly-CSharp-Editor", "tests": ["N.Foreign.T"], "sec": 120}}
 code, ran, calls, output = run_main(["--plan", "--json", "--all", "--unity"], {"A": None}, ["A"], catalog_, mirrors=2)
@@ -884,7 +1003,7 @@ expect("whole: an incomplete run (Unity ended 3) fails the run and drops no fixt
        (2, True, True))
 def half(args, label):  # the whole run ends 0 with A's tests only: B came back with nothing
     return (0, {"N.ATests.T": ("Passed", "A", "N.ATests", 1.0, 2)}) if args[0] == "-a" else (0, {})
-code, _, _, out = run_main(["--all", "--no-cache"], {"A": None, "B": None}, ["A", "B"],
+code, _, _, out = run_main(["--details", "--all", "--no-cache"], {"A": None, "B": None}, ["A", "B"],
                            shared_a | {"N.BTests": {"asm": "B", "tests": ["N.BTests.T"], "copies": {"N.BTests.T": 2}}},
                            fixtures={"N.ATests": 0, "N.BTests": 0}, unity=half)
 expect("whole: an assembly the run returned nothing for fails the run, by name", (code, "no test came back" in out and "B" in out), (2, True))
@@ -1011,9 +1130,9 @@ one_line = source("OldTests") + "namespace N { public class OneLineTests { [Test
 lib = {"Old": one_line, "Lib": "namespace N { public class Lib { } }\n"}
 lib_catalog = old | {"N.OneLineTests": {"asm": "Old", "tests": ["N.OneLineTests.T"]}}
 for red, want in (({"N.OneLineTests.T": "Failed"}, 2), ({}, 0)):
-    code, _, _, out = run_main(["--all"], lib, ["Old"], lib_catalog, red=red, deps={"Old": ["Lib"]}, unity_only={"N.OneLineTests.T": ("Old", "N.OneLineTests")})
+    code, _, _, out = run_main(["--details", "--all"], lib, ["Old"], lib_catalog, red=red, deps={"Old": ["Lib"]}, unity_only={"N.OneLineTests.T": ("Old", "N.OneLineTests")})
     expect(f"lib: a catalog fixture the parse does not see runs in Unity by name ({'red' if red else 'green'})",
-           (code, "N.OneLineTests.T" in out if red else True), (want, True))
+           (code, "  N.OneLineTests · 1 failed\n    T · 1 failed\n" in out if red else True), (want, True))
 # (b) a learning run whose kit-unity ends 0 with no test in its XML: .NET's fixtures are not accounted for
 code, _, _, out = run_main(["--all"], {"Old": None}, ["Old"], unity=fake_unity('<test-run></test-run>'))
 expect("conservation: a learning run whose Unity returned no test fails the run, naming the fixture",
@@ -1106,7 +1225,7 @@ for xml_, code_ in ((setup_xml, 2), (fixed_xml, 0)):
     if xml_ is setup_xml:
         catalog_after = set(keep["state"]["catalog"]) | {test for entry in keep["state"]["catalog"].values() for test in entry["tests"]}
 expect("a OneTimeSetUp failure as UTF writes it: its 2 cases fail, no emptied suite or DLL path counts; fixed, green",
-       (outs[0][0], "failed · 2" in outs[0][3], "N.F.M" in catalog_after, any("Broken" in name for name in catalog_after), outs[1][0]), (2, True, False, False, 0))
+       (outs[0][0], "2 failed" in outs[0][3], "N.F.M" in catalog_after, any("Broken" in name for name in catalog_after), outs[1][0]), (2, True, False, False, 0))
 
 # An Inconclusive test UTF 1.6 counts as failed (Unity ends 2, kit-unity --all is red): so is the run, and its verdict.
 # And Unity ending 2 with no test failed in a whole XML is no clean run: 3, red, as kit-unity reads it.
@@ -1167,9 +1286,9 @@ with tempfile.TemporaryDirectory() as root:
     open(fake_path, "w", encoding="utf-8").write(
         "#!/usr/bin/env python3\nimport time\n"
         + "print('boom', flush=True)\ntime.sleep(30)\n")
-    saved_run = (graph.HERE, graph.say, graph.OUT, graph.subprocess.Popen)
+    saved_run = (graph.HERE, graph.phases_of, graph.OUT, graph.subprocess.Popen)
     graph.HERE, graph.OUT = root, root
-    graph.say = lambda line: (_ for _ in ()).throw(RuntimeError("read broke")) if "boom" in line else None
+    graph.phases_of = lambda line: (_ for _ in ()).throw(RuntimeError("read broke")) if "boom" in line else {}
     children = []
     def capture_child(*args, **kwargs):
         child = saved_run[3](*args, **kwargs)
@@ -1182,7 +1301,7 @@ with tempfile.TemporaryDirectory() as root:
     except RuntimeError as raised:
         error = str(raised)
     finally:
-        graph.HERE, graph.say, graph.OUT, graph.subprocess.Popen = saved_run
+        graph.HERE, graph.phases_of, graph.OUT, graph.subprocess.Popen = saved_run
     expect("unity_run: one owned child was started", len(children), 1)
     for child in children:
         try:
@@ -1211,6 +1330,12 @@ loader = "namespace N\n{\n    public class LoaderTests\n    {\n        [Test]\n 
 code, ran, _, _ = run_main([], {"Old": None, "Loader": loader}, ["Old", "Loader"], old | {"N.LoaderTests": {"asm": "Loader", "tests": ["N.LoaderTests.T"]}},
                            branch=[], changed=["Assets/Game/Loader/Data/config.json", "Assets/Game/Old/Notes.md"])
 expect("branch with an asset changed and no code: the tests that read files run, the others not", (code, ran), (0, ["Loader"]))
+
+for selector in ("affected", "--code-only"):
+    code, ran, _, _ = run_main([selector], {"Old": None, "Loader": loader}, ["Old", "Loader"],
+                               old | {"N.LoaderTests": {"asm": "Loader", "tests": ["N.LoaderTests.T"]}},
+                               branch=["Old"], changed=["Assets/Game/Old/Old.cs", "Assets/Game/Loader/Data/config.json"])
+    expect(f"{selector} keeps code-affected tests and ignores asset expansion", (code, ran), (0, ["Old"]))
 
 # All from the cache: a name pattern that picks only a fixture not here (another branch's) matched nothing: 4.
 code, _, _, _ = run_main(["N.RemovedTests"], {"Old": None}, ["Old"], old | {"N.RemovedTests": {"asm": "Old", "tests": ["N.RemovedTests.T"]}},
@@ -1241,7 +1366,7 @@ grown = "namespace N\n{\n    public class NewTests\n    {\n        [Test]\n     
 code, _, unity, _ = run_main([], {"Old": None, "New": grown}, ["Old"], learned, red={"N.NewTests.U": "Failed"}, branch=["New"])
 expect("an assembly only Unity builds, a method the catalog lacks: it runs whole, the new method runs",
        (code, sum(whole_in([call], "New") for call in unity), any("N.NewTests.U" in names for _, names in unity)), (2, 1, True))
-code, _, _, out = run_main(["--all"], {"Old": None, "New": "// [Test] to come\n"}, ["Old"], old)
+code, _, _, out = run_main(["--details", "--all"], {"Old": None, "New": "// [Test] to come\n"}, ["Old"], old)
 expect("new test assembly with a test attribute and no fixture found: Unity runs it whole, nothing comes back — the run fails and names it",
        (code, "New" in out and "no test came back" in out), (2, True))
 
@@ -1733,6 +1858,7 @@ expect("expected: names (half of N.A), a regex, whole assemblies, nothing known"
 # progress: .NET batches done of all, each Unity run's time against its estimate — over it said so; nothing yet is "starting".
 run = {"net": {"done": 3, "total": 8}, "unity": {"1.1": {"started": 0, "expect": 100}, "1.2": {"started": 0, "expect": 30}, "2.1": {"started": 0}}}
 expect("progress: one line for status and the board", graph.progress(run, now=40), ".NET 3/8 · unity 1.1 40s of ~1m40s · unity 1.2 40s, over ~30s · unity 2.1 40s")
+expect("live progress keeps time for the footer", graph.progress(run, now=40, show_time=False), ".NET 3/8 · Unity 1.1 · Unity 1.2 · Unity 2.1")
 expect("progress: nothing yet", graph.progress({}), "starting")
 
 # details for the board, as kit-unity writes them: a failed test's class and method with the first line of its message,
@@ -1875,6 +2001,31 @@ expect("split: the slots do not depend on the order the tests come in",
 # Persistent ignores neither reuse whole-suite verdicts nor teach a partial fixture as complete.
 ignore_source = source("ATests").replace("public void T() { }", "public void T() { }\n        [Test] public void U() { }")
 ignore_catalog = {"N.ATests": {"asm": "A", "tests": ["N.ATests.T", "N.ATests.U"]}}
+clean_catalog = {"N.BTests": {"asm": "B", "tests": ["N.BTests.T"]},
+                 "N.CTests": {"asm": "C", "tests": ["N.CTests.T"]}}
+kept = {}
+code, ran, calls, _ = run_main(["--all"], {"A": ignore_source, "B": None, "C": None}, ["A", "B", "C"],
+                                ignore_catalog | clean_catalog, ignore="N.ATests.T\n", keep=kept,
+                                verdicts={"key-C": {"at": 1, "cases": 1, "failed": []}})
+expect("assembly ignores: only B runs on .NET; C uses its cached verdict", (code, ran), (0, ["B"]))
+expect("assembly ignores: Unity only runs the remaining case in A", [n for _, ns in calls for n in ns], ["N.ATests.U"])
+expect("assembly ignores: B learns and stores its verdict", ("key-B" in kept["verdicts"], kept["state"]["fixtures"].get("N.BTests", 0) > 2), (True, True))
+expect("assembly ignores: A retains its catalog", kept["state"]["catalog"]["N.ATests"], ignore_catalog["N.ATests"])
+for flags in (["--unity"], ["--net"], []):
+    kept = {}
+    code, ran, calls, _ = run_main(["--all", *flags], {"A": ignore_source, "B": None}, ["A", "B"],
+                                    ignore="N.ATests.T\n", keep=kept)
+    expect(f"cold ignore {flags}: both allowed cases accounted for", (code, kept["last_failed"]), (0, ""))
+    expect(f"cold ignore {flags}: excluded case never ran in Unity",
+           any("N.ATests.T" in seen for _, seen in calls), False)
+    expect(f"cold ignore {flags}: partial fixture never learned", "N.ATests" in kept["state"]["catalog"], False)
+    if "--net" not in flags:
+        expect(f"cold ignore {flags}: only complete assembly cached", set(kept["verdicts"]), {"key-B"})
+    else:
+        expect("cold --net: clean fixture still learned", "N.BTests" in kept["state"]["fixtures"], True)
+code, ran, calls, _ = run_main([], {"A": ignore_source, "B": None}, ["A", "B"], ignore_catalog | clean_catalog,
+                                branch=["B"], ignore="N.ATests.T\n")
+expect("ignore outside branch scope preserves .NET", (code, ran, calls), (0, ["B"], []))
 for argv in (["--all"], ["--all", "--unity"], ["--all", "--net"], ["ATests"], ["--failed"]):
     kept = {}
     code, ran, calls, out = run_main(argv, {"A": ignore_source}, ["A"], ignore_catalog,

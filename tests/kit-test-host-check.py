@@ -100,6 +100,10 @@ with tempfile.TemporaryDirectory() as root:
                             "[NUnit.Framework.Test] public void ProductionDidNot() { NUnit.Framework.Assert.IsFalse(Boot.Ran); } }")
     sources["Ignore"] = ('public class IgnoreTests { [NUnit.Framework.TestCase(1, 2)] [NUnit.Framework.TestCase(3, 4)] '
                          'public void Case(int x, int y) { if (x == 1) NUnit.Framework.Assert.Fail("must not run"); } }')
+    sources["Coroutine"] = ("namespace UnityEngine.TestTools { public class UnityTestAttribute : System.Attribute { } } "
+                            "public class CoroutineTests { [NUnit.Framework.Test, UnityEngine.TestTools.UnityTest] "
+                            "public void Coroutine() { NUnit.Framework.Assert.Fail(\"must run only in Unity\"); } "
+                            "[NUnit.Framework.Test] public void Plain() { } }")
     uses = {"Uni": ["UniTask"], "Ext": ["UnityEngine.Native"], "InitTests": ["InitUtil", "Prod"]}  # references to others of these, built first
     for name, code in sources.items():
         os.makedirs(f"{root}/{name}")
@@ -130,7 +134,20 @@ with tempfile.TemporaryDirectory() as root:
            (ignored.returncode, [test for test, _ in listed], outcomes),
            (0, ["IgnoreTests.Case(3,4)"], {"IgnoreTests.Case(3,4)": "Passed"}))
 
+    routed = os.path.join(root, "unity-cases.json")
+    open(routed, "w").write('["IgnoreTests.Case(1,2)"]')
+    subprocess.run(["dotnet", host_dll, out, "Ignore", result, "", "", "", "", routed], env=graph.HOST_ENV, check=True)
+    listed, outcomes, _, started = graph.read_results(open(result))
+    expect("host: Unity-owned parameterized case is discovered but never started",
+           (len(listed), started, outcomes), (2, ["IgnoreTests.Case(3,4)"], {"IgnoreTests.Case(3,4)": "Passed"}))
+
     expect("host: a test assembly runs its tests", run("Tests"), (0, ["listed", "started", "Passed"]))
+    run("Coroutine")
+    listed, outcomes, _, started = graph.read_results(run.lines)
+    expect("host: an attributed method is discoverable but cannot run on .NET",
+           ([test for test, _ in listed], started, outcomes),
+           (["CoroutineTests.Coroutine", "CoroutineTests.Plain"], ["CoroutineTests.Plain"],
+            {"CoroutineTests.Coroutine": "UnityRequired", "CoroutineTests.Plain": "Passed"}))
     expect("host: an assembly with no fixtures is empty, not unknown", run("Empty"), (0, []))
     expect("host: an assembly it cannot load exits 3 with nothing listed", run("Missing")[0], 3)
     run("Source")
@@ -199,6 +216,10 @@ with tempfile.TemporaryDirectory() as root:
     node, said = graph.test_node("Uni", host_dll, None), []
     say, graph.say = graph.say, said.append
     graph.report("Uni", [node], 0.0)
+    assert not said
+    graph.SHOW_DETAILS = True
+    graph.report("Uni", [node], 0.0)
+    graph.SHOW_DETAILS = False
     graph.say = say
     expect("host: an exception UniTask publishes from a finalizer does not take the process down; the batch line tells it",
            (node[1], node[3], "unobserved ×1: InvalidOperationException: never\\tawaited\\nhere" in said[0]), ({"UniTests.T": "Passed"}, "", True))

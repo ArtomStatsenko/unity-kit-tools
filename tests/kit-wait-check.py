@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory() as tmp:
         name,text,code,prefix=case
         log=Path(tmp)/name;log.write_text(text,encoding='utf-8')
         result=subprocess.run([sys.executable,str(TOOL),'--from','0','--timeout','1'],env=dict(os.environ,UT_EDITOR_LOG=str(log)),capture_output=True,text=True,encoding='utf-8')
-        assert result.returncode==code and result.stdout.splitlines()[-1].startswith(prefix),(name,result.stdout,result.stderr)
+        assert result.returncode==code and result.stdout.splitlines()[-2].startswith(prefix) and result.stdout.splitlines()[-1].startswith("Total · "),(name,result.stdout,result.stderr)
     with ThreadPoolExecutor() as pool:
         list(pool.map(check,cases))
     for name, text, code, outcome in [('ok', START+OK, 0, 'success'), ('bad', START+'error CS1000: failed\n'+BAD, 1, 'compile_errors'), ('failed', START+BAD, 1, 'build_failed'), ('idle', '', 5, 'timeout')]:
@@ -147,7 +147,7 @@ with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(os.environ, UT_EDITOR_LOG=str(log)), patch.object(module.time, 'sleep', side_effect=settle) as sleep, contextlib.redirect_stdout(output):
                 code = module.main(['--from', '0', '--timeout', '0'])
             assert sleep.call_count == 1
-            assert code == expected and output.getvalue().splitlines()[-1].startswith(verdict), (mutation, label, code, output.getvalue())
+            assert code == expected and output.getvalue().splitlines()[-2].startswith(verdict) and output.getvalue().splitlines()[-1].startswith("Total · "), (mutation, label, code, output.getvalue())
 
     log.write_text('', encoding='utf-8')
     clock = iter([0, 0, 1, 60, 61, 121, 122])
@@ -158,7 +158,7 @@ with tempfile.TemporaryDirectory() as tmp:
     output, updates = io.StringIO(), io.StringIO()
     with patch.dict(os.environ, UT_EDITOR_LOG=str(log)), patch.object(module.time, 'monotonic', side_effect=clock), patch.object(module.time, 'sleep', side_effect=poll_sleep), contextlib.redirect_stdout(output), contextlib.redirect_stderr(updates):
         code = module.main(['--from', '0', '--timeout', '122'])
-    assert code == 5 and output.getvalue().startswith('✗ a compile started but did not finish')
+    assert code == 5 and '✗ a compile started but did not finish' in output.getvalue()
     assert updates.getvalue().splitlines() == [
         'kit-wait · waiting for compile · 0s',
         'kit-wait · compiling · 1s',

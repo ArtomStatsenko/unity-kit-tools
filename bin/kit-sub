@@ -16,6 +16,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import kit_help
+from kit_progress import phase_line
 import kit_platform as platform
 
 
@@ -78,7 +79,7 @@ def main(args):
     if as_json:
         print(json.dumps({"schema_version": 1, "tool": "kit-sub", "action": "preview", "exit_code": 0, "file": path, "counts": counts, "total": sum(counts)}, ensure_ascii=True))
     else:
-        print(f"✓ {path}: {sum(counts)} {'would be replaced' if dry_run else 'replaced'}" + (f" ({' + '.join(map(str, counts))})" if len(counts) > 1 else ""))
+        print(phase_line(path, f"{sum(counts)} {'would be replaced' if dry_run else 'replaced'}" + (f" ({' + '.join(map(str, counts))})" if len(counts) > 1 else "")))
 
 if __name__ == "__main__":
     args = sys.argv[1:]

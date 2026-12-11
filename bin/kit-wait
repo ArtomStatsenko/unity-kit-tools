@@ -19,6 +19,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import kit_platform as platform
 import kit_help
+from kit_progress import LiveProgress, phase_line, result_lines, total_line, supports_live_output
 
 
 class CompileLog:
@@ -106,6 +107,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('action', nargs='?', choices=['mark'])
     parser.add_argument('--json', action='store_true')
+    parser.add_argument('--details', action='store_true')
     parser.add_argument('--focus', action='store_true')
     parser.add_argument('--timeout', type=int, default=180)
     parser.add_argument('--from', dest='offset', type=int)
@@ -132,7 +134,7 @@ def main(argv=None):
         if args.json:
             print(json.dumps({'schema_version': 1, 'tool': 'kit-wait', 'action': 'mark', 'exit_code': 0, 'outcome': 'marked', 'path': str(log), 'offset': offset}))
         else:
-            print(f'✓ marked at byte {offset}')
+            print(phase_line('Mark log', f'marked at byte {offset}'))
         return 0
     if not log.is_file():
         if args.json:
@@ -160,23 +162,34 @@ def main(argv=None):
         print('⚠ could not focus Unity automatically; focus the editor manually', file=sys.stderr if args.json else sys.stdout)
     started = time.monotonic()
     reader = CompileLog(offset, identity, marked, tail)
+    live = LiveProgress(sys.stderr) if not args.json and supports_live_output(sys.stderr) else None
     last_phase, next_progress = None, 0
     while True:
         block = reader.poll(log)
         if block:
+            if live:
+                live.write("")
+                live.flush()
             time.sleep(0.2)  # output can land just after the Tundra verdict
             block = reader.poll(log) or block
             break
         elapsed = time.monotonic() - started
         if elapsed >= args.timeout:
+            if live:
+                live.write("")
+                live.flush()
             message = 'a compile started but did not finish' if reader.saw_start else 'no compile started'
             if args.json:
                 print(json.dumps({'schema_version': 1, 'tool': 'kit-wait', 'action': 'wait', 'exit_code': 5, 'outcome': 'timeout', 'path': str(log), 'compile_started': message.startswith('a compile'), 'timeout_seconds': args.timeout}))
             else:
-                print(f'✗ {message} in {args.timeout}s — the editor may need focus (--focus)')
+                print(*result_lines('Compile result', f'✗ {message} — the editor may need focus (--focus)',
+                                    color=supports_live_output(sys.stdout)), sep='\n')
+                print(total_line(elapsed))
             return 5
         phase = 'compiling' if reader.saw_start else 'waiting for compile'
-        if phase != last_phase or elapsed >= next_progress:
+        if live:
+            live.update(phase, elapsed, show_time=False)
+        elif phase != last_phase or elapsed >= next_progress:
             print(f'kit-wait · {phase} · {int(elapsed)}s', file=sys.stderr, flush=True)
             last_phase, next_progress = phase, elapsed + 60
         time.sleep(min(0.2, args.timeout - elapsed))
@@ -187,15 +200,18 @@ def main(argv=None):
         print(json.dumps({'schema_version': 1, 'tool': 'kit-wait', 'action': 'wait', 'exit_code': int(outcome != 'success'), 'outcome': outcome, 'path': str(log), 'elapsed_seconds': elapsed, 'error_count': len(errors), 'errors': [error[:1000] for error in errors[:20]]}, ensure_ascii=True))
         return 1 if outcome != 'success' else 0
     if errors:
-        for error in errors[:20]:
+        for error in errors[:20] if args.details else ():
             print('  ' + error)
-        print(f'✗ {len(errors)} error CS · {elapsed}s')
-        return 1
-    if 'Tundra build failed' in block:
-        print(f'  {log}\n✗ the build failed with no error CS line · {elapsed}s')
-        return 1
-    print(f'✓ compiled clean · {elapsed}s')
-    return 0
+        verdict = f'✗ {len(errors)} error CS'
+    elif 'Tundra build failed' in block:
+        if args.details:
+            print(f'  {log}')
+        verdict = '✗ the build failed with no error CS line'
+    else:
+        verdict = '✓ compiled clean'
+    print(*result_lines('Compile result', verdict, color=supports_live_output(sys.stdout)), sep='\n')
+    print(total_line(elapsed))
+    return int(verdict.startswith('✗'))
 
 
 if __name__ == '__main__':

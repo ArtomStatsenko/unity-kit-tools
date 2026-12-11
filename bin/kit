@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Choose a Unity Kit Tools action in the terminal."""
+import subprocess
+import sys
+from pathlib import Path
+
+import kit_platform
+from kit_preview import _read_key
+from kit_progress import styled, supports_live_output
+
+ACTIONS = (
+    ("Run tests", "Test changes on this branch", "kit-test"),
+    ("Preview test plan", "See which tests would run", "kit-test", "--plan"),
+    ("Rerun failures", "Repeat the last failed tests", "kit-test", "--failed"),
+    ("View failures", "Read messages and stack traces", "kit-test", "--report"),
+    ("Check assemblies", "Inspect references and usings", "kit-asm", "check"),
+    ("Run status", "Inspect the current test run", "kit-test", "status"),
+    ("Run affected tests", "Test changed assemblies and their dependents", "kit-test", "affected"),
+    ("Sync C# projects", "Update .csproj compile lists", "kit-csproj"),
+)
+
+
+def menu():
+    args = sys.argv[1:]
+    if args or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print(__doc__, "Run kit in an interactive terminal, or use a command directly:", sep="\n")
+        for name, _, *command in ACTIONS:
+            print(f"  {' '.join(command):22} {name}")
+        return int(bool(args and args not in (["--help"], ["-h"])))
+    selected = 0
+    shortcuts = "123456789"[:len(ACTIONS)]
+    # The alternate screen keeps the invoking terminal and the command's output intact.
+    ansi = supports_live_output(sys.stdout)
+    try:
+        if ansi:
+            print("\033[?1049h", end="")
+        while True:
+            title = styled("Unity Kit Tools", "1") if ansi else "Unity Kit Tools"
+            rows = [title, ""]
+            for index, (name, description, *_) in enumerate(ACTIONS):
+                marker = "➤" if index == selected else " "
+                label = f"{marker} {index + 1}. {name:20}"
+                if ansi and index == selected:
+                    label = styled(label, "1;36")
+                rows.append(f"{label} {description}")
+            print(("\033[H" if ansi else "") + "\n".join(rows))
+            key = _read_key(f"\n↑↓  Select   Enter  Run   1–{shortcuts[-1]}  Run directly   Q  Quit  ", arrows=True)
+            if key in ("up", "down"):
+                selected = (selected + (1 if key == "down" else -1)) % len(ACTIONS)
+            elif key in ("\n", "\r"):
+                break
+            elif len(key) == 1 and key in shortcuts:
+                selected = int(key) - 1
+                break
+            elif key.lower() == "q" or key in ("", "\x04", "\x03"):
+                return 0
+    finally:
+        print("\033[?1049l" if ansi else "\n", end="", flush=True)
+    _, _, tool, *arguments = ACTIONS[selected]
+    marker = styled("➤", "36") if ansi else "➤"
+    print(marker, " ".join([tool, *arguments]), flush=True)
+    return subprocess.call(kit_platform.command(Path(__file__).with_name(tool), *arguments))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(menu())
+    except KeyboardInterrupt:
+        sys.exit(130)

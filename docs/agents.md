@@ -27,6 +27,10 @@ Run project commands with the Unity checkout root as the working directory. Star
 
 ## Read the result
 
+For live test runs, `kit-test --json --progress=jsonl` writes newline-delimited events to stderr and the final result to stdout. Read both streams concurrently. Each event has `schema_version`, `event` and `elapsed_sec`. The stream begins with `started` and ends with `finished` and its `exit_code`. During execution, `progress` carries .NET batch counters and active Unity wave names, `batch_finished` identifies a completed assembly, and `unity_started` / `unity_finished` identify wave transitions. Diagnostic lines appear as `log` events. Using `--progress=jsonl` alone keeps the human-readable result on stdout.
+
+For assembly analysis, `kit-asm check --json --progress=jsonl` uses the same two streams. The `progress` events name the current phase and include `done` and `total` when known. A `heartbeat` reports elapsed time during long phases. This also works with `compile` and other assembly commands. Progress streaming disables interactive edit prompts.
+
 JSON documents use `schema_version`, `tool`, `action` and `exit_code`. Keep stdout and stderr separate. For a completed operation, parse stdout even if the exit code is nonzero. Some input or setup errors exit with diagnostics before a document is available. Missing counts mean the runner did not produce accounting for this invocation.
 
 ```python

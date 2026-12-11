@@ -1,5 +1,5 @@
 """Shared grouped CLI help. Help never needs a project, editor, or writable state."""
-import os
+from kit_progress import supports_live_output
 import re
 import sys
 import json
@@ -34,6 +34,7 @@ ROOTS = {
 
 SELECT TESTS
   kit-test                 Tests affected by this branch
+  affected                 Only tests in changed assemblies and their dependents
   --all                    All known EditMode tests (Integration excluded)
   NAME …                   Test / fixture name regexes, ORed
   -n, --namespace NS       Namespace and children; comma-separated
@@ -45,6 +46,8 @@ CHOOSE EXECUTION
   --net                    .NET only; no Unity fallback
   --no-cache               Bypass saved test verdicts
   --json                   Structured result for a test run
+  --details                Show per-assembly diagnostics and grouped failed tests
+  --progress=jsonl         Stream live run events on stderr
 
 EXCLUDE TESTS
   ignore [NAME …] [-r WHY]  Add literal names; no names prints the list and comments
@@ -54,7 +57,7 @@ EXCLUDE TESTS
     Company.Tests.InventoryTests.KnownFailure
     Company.Tests.LegacyTests
   # starts a whole-line comment. Remove an entry to restore the test.
-  ! Active entries use Unity unless --net is explicit; no result cache or learning.
+  ! Only affected assemblies use Unity (or --net) and bypass verdicts and learning.
 
 PREVIEW & CONTROL
   --plan [--json]          Preview routing; run nothing
@@ -84,7 +87,8 @@ PREVIEW & CONTROL
   --json                   Structured result on stdout
   --timeout SEC            Stop after whole seconds (default: no timeout)
   --no-wait                Exit instead of waiting for a busy mirror
-  --progress               Print phase changes and progress each minute
+  --details                Show failure messages and compiler diagnostics
+  --progress               Show the live phase in an interactive terminal
   -q, --quiet              Omit progress
 
 INSPECT & MANAGE
@@ -124,6 +128,8 @@ INSPECT THE PROJECT
 
 OPTIONS
   --json                   Return a structured result for any command
+  --progress=jsonl         Stream assembly analysis and compilation progress on stderr
+  --details                check/fix: show retained imports by file and references by assembly
   --apply                  refs/usings: edit, compile, restore if verification fails
   --only VALUE,…           refs/usings/engine/core: narrow the analysis
   --list                   usings: one path:line per unnecessary using
@@ -165,6 +171,7 @@ WORKFLOW
   kit-wait                 Wait from the saved mark, or from the current log end
 
 OPTIONS
+  --details                Show compiler errors and the failed build log path
   --focus                  Try to focus the editor before waiting
   --timeout SEC            Wait at most SEC seconds (default: 180; nonnegative)
   --from BYTE              Read from this byte offset instead of the saved mark
@@ -199,9 +206,9 @@ EXIT CODES
 
 TOPICS = {
     'kit-asm': {
-        'check': ('[--base REF] [--json]', 'Report unnecessary usings and unused/missing references.',
+        'check': ('[--base REF] [--details] [--json]', 'Report unnecessary usings and unused/missing references.',
                   '--base REF  Comparison base (or KIT_BASE).\nIn a terminal, confirm [y/N] to apply findings. --json and redirected I/O only report.\nExit 0 clean or fixed; 1 outstanding findings / usage.'),
-        'fix': ('[--base REF] [--json]', 'Remove unnecessary usings, then references freed by those removals.',
+        'fix': ('[--base REF] [--details] [--json]', 'Remove unnecessary usings, then references freed by those removals.',
                 '--base REF  Comparison base (or KIT_BASE).\n! Edits source files; verification failures restore affected edits.\nReferences in assemblies with #if require byte-identical Editor and Player builds.\nUncompilable assemblies are warned about.\nExit 0 completed; 1 skipped / unverified / unapplied edits or usage.'),
         'compile': ('[--base REF] [--json]', 'Compile branch-touched assemblies and their dependents.',
                     '--base REF  Comparison base (or KIT_BASE).\nRequires an imported compiler template. Unchanged reference builds are cached.\nExit 0 compiled or empty scope; 1 missing response file / usage; 2 compile errors.'),
@@ -234,6 +241,11 @@ TOPICS = {
                      'Cannot mix with a platform, names, namespaces, assemblies, categories or --names.\nDirect kit-unity does not read .kit-test-ignore.\nExit codes are the same as a normal kit-unity test run.'),
     },
     'kit-test': {
+        'affected': ('[--base REF] [--plan] [--no-cache] [--net | --unity] [--json]',
+                     'Run EditMode tests in changed assemblies and their dependents.',
+                     'Uses the same Git base and changed assembly detection as kit-asm check. Asset changes do not widen selection.\n'
+                     '--plan previews the selection and routing. --no-cache bypasses saved test verdicts.\n'
+                     'Cannot combine with --all, --failed, --report, names or namespaces.'),
         'ignore': ('[NAME …] [-r TEXT | --remove | --set-reason TEXT] [--json]',
                    'Add/remove ignore entries, change reasons, or show the file.',
                    '-r, --reason TEXT  Add new names with one shared comment; duplicates keep old comments.\n--remove           Remove exact file entries, not names matched by broader rules.\n--set-reason TEXT  Change reasons; every named entry must already exist.\nNAME               Literal full test, method, fixture or namespace name.\nExamples: kit-test ignore N.Foo.Bad -r "issue #123"\n          kit-test ignore --remove N.Foo.Bad N.Bar.Bad\n          kit-test ignore N.Foo.Bad --set-reason "new issue"\nNo names: print .kit-test-ignore and comments. Several names share one reason.\nChanging part of a group keeps its other names under the old reason.\nComments directly before names belong to that group; empty groups lose their comments.\nStandalone notes (separated by a blank line) stay. --set-reason never adds missing entries.\nRemoving a method entry does not override a remaining fixture/namespace exclusion.\nRun from the Unity project root. No compiler, test run or run-board change.\nExit 0 shown/updated/already absent; 1 usage, missing reason target or file error.'),
@@ -245,13 +257,14 @@ TOPICS = {
                      'NAME filters the saved report. --json outputs structured results. No tests run.\nReads previous results without applying a newly edited .kit-test-ignore.'),
         '--failed': ('[--net] [--plan]', 'Rerun recorded test/fixture failures in this checkout.',
                      '--net   .NET only, without Unity fallback.\n--plan  Preview routing; run nothing.\nThe project ignore list applies. Cannot combine with --unity.\nExit 4 when no recorded tests remain; non-test failures can still fail the run.'),
-        '--plan': ('[--all | NAME … | -n NS | --failed] [--net | --unity] [--json]',
+        '--code-only': ('[options]', 'Alias for kit-test affected.', 'See kit-test affected --help.'),
+        '--plan': ('[--code-only | --all | NAME … | -n NS | --failed] [--net | --unity] [--json]',
                    'Preview cache, .NET and Unity routing without executing tests.',
-                   'Requires an existing compiler/template setup. Keeps previous results.\n--json outputs the plan as JSON.\n--unity does not combine with named selection, --failed or --net.\nActive .kit-test-ignore entries bypass result caching and routing learning.'),
+                   'Use kit-test affected --plan to preview the code-affected scope.\nRequires an existing compiler/template setup. Keeps previous results.\n--json outputs the plan as JSON.\n--unity does not combine with named selection, --failed or --net.\nOnly assemblies with excluded tests bypass result caching and routing learning.'),
         '--unity': ('[--all] [--base REF] [--no-cache]', 'Run selected branch/full-scope assemblies in Unity only.',
                     'Cannot combine with names, --failed or --net. Cached verdicts can answer a run.\n--no-cache bypasses verdict reuse. .kit-test-ignore still applies.'),
         '--net': ('[--all | NAME … | -n NS | --failed]', 'Run selected assemblies on .NET only.',
-                  'No Unity fallback and no result-verdict reuse. The project ignore list applies.\nAssemblies unavailable to the .NET compiler fail rather than silently passing.'),
+                  'No Unity fallback and no result-verdict reuse. The project ignore list applies.\n[UnityTest] cases are listed in the Unity tail.\nAssemblies unavailable to the .NET compiler fail rather than silently passing.'),
     },
     'kit-wait': {
         'mark': ('', 'Save the current Editor.log byte offset before editing.',
@@ -285,7 +298,7 @@ def capabilities(tool):
                      'notes': notes.splitlines()}
               for name, (usage, purpose, notes) in TOPICS.get(tool, {}).items()}
     usage = {
-        'kit-test': 'kit-test [--all | NAME ... | -n NS | --failed] [options] | status | kill | ignore [options]',
+        'kit-test': 'kit-test [affected | --all | NAME ... | -n NS | --failed] [options] | status | kill | ignore [options]',
         'kit-unity': 'kit-unity [EditMode|PlayMode] [NAME ...] [options] | report | log | status | kill | pool K',
         'kit-asm': 'kit-asm COMMAND [options] [ASM ...]',
         'kit-csproj': 'kit-csproj [--dry-run [--json]] [NAME ...]',
@@ -327,7 +340,7 @@ def render(tool, argv=(), details='', color=None):
         text = ROOTS[tool]
     text += f'\n\nHELP\n  -h, --help    Help here; add after a command for its specific help\n  --help-all    Full reference\n  --capabilities  Machine-readable discovery (standalone)\n  More: docs/tools.md · docs/limitations.md'
     if color is None:
-        color = sys.stdout.isatty() and 'NO_COLOR' not in os.environ and os.environ.get('TERM') != 'dumb'
+        color = supports_live_output(sys.stdout)
     if color:
         text = re.sub(r'^([A-Z][A-Z &]+)$', '\033[36m\033[1m\\1\033[0m', text, flags=re.M)
         text = re.sub(r'^(  )([^!\s].*?)(?= {2,})', '\\1\033[36m\033[1m\\2\033[0m', text, flags=re.M)

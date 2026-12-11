@@ -13,12 +13,14 @@ python -m pip install .
 kit-unity --help
 ```
 
-Use `python3` in place of `python` if that is how Python is installed. The package installs the six `kit-*` commands; pip's scripts directory must be on `PATH`. For development, use `python -m pip install -e .` in a virtual environment.
+Use `python3` in place of `python` if that is how Python is installed. Run `kit` for the interactive menu. Use ↑/↓ and Enter to choose an action, or Q to quit. In a terminal, the selected action is highlighted and test runs and assembly checks show an animated status line. Set `NO_COLOR=1` for plain output.
+
+The package installs `kit` and the six `kit-*` commands; pip's scripts directory must be on `PATH`. For development, use `python -m pip install -e .` in a virtual environment.
 
 **Zsh Tab completion.** The package installs `_kit_tools` under the Python environment’s `share/zsh/site-functions`. To use it from a virtual environment, add that directory to `fpath` in `~/.zshrc` before the existing `compinit` call. From a source checkout you can use its `completions` directory instead:
 
 ```zsh
-fpath=(/absolute/path/to/omnikit-tools/completions $fpath)
+fpath=(/absolute/path/to/unity-kit-tools/completions $fpath)
 autoload -Uz compinit
 compinit
 ```
@@ -62,12 +64,13 @@ Every command has grouped `-h` / `--help` and a full `--help-all` reference. Add
 ```text
 kit-test --plan
 kit-test
+kit-test affected
 kit-unity PlayMode --all
 kit-asm check
 kit-csproj
 ```
 
-`kit-test --plan` reports the planned route without running tests, but needs an existing compiler/template setup. A normal `kit-test` run covers the branch's affected test assemblies; use `--all` for the full known EditMode scope. `kit-asm fix`, `kit-csproj`, and `kit-sub` edit files, so review their diffs.
+`kit-test --plan` reports the planned route without running tests, but needs an existing compiler/template setup. A normal `kit-test` run covers the branch's affected test assemblies. Use `kit-test affected` for the assembly scope of `kit-asm check` plus dependent test assemblies, or `kit-test --all` for the full known EditMode scope. `kit-asm fix`, `kit-csproj`, and `kit-sub` edit files, so review their diffs.
 
 ## Exclude selected tests
 
@@ -92,7 +95,7 @@ Company.Tests.ParameterTests.Case(1,2)
 Company.Tests.LegacyTests
 ```
 
-Run `kit-test` as usual. The list also applies to `--all`, `--failed`, `--net`, and `--unity`. Use `kit-test ignore --remove FULL_NAME` to remove an exact entry; other fixture/namespace entries can still exclude the same tests. A missing or comment-only file keeps normal routing. With active exclusions, the runner uses Unity unless `--net` is explicit and bypasses result-cache reuse and routing learning, so runs can take longer. Direct `kit-unity` commands do not read this file. See [exclusion rules and examples](docs/tools.md#persistent-test-exclusions).
+Run `kit-test` as usual. The list also applies to `--all`, `--failed`, `--net`, and `--unity`. Use `kit-test ignore --remove FULL_NAME` to remove an exact entry; other fixture/namespace entries can still exclude the same tests. A missing or comment-only file keeps normal routing. Assemblies with excluded tests run in Unity unless `--net` is explicit. Other assemblies retain normal .NET routing, cached verdicts and learning. Direct `kit-unity` commands do not read this file. See [exclusion rules and examples](docs/tools.md#persistent-test-exclusions).
 
 ## What to know before running
 

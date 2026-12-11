@@ -15,7 +15,7 @@
 
   --timeout SEC    stop the editor after whole seconds, exit 5
   --no-wait        exit 1 instead of waiting for a busy mirror
-  --progress       print phase changes and a progress line each minute
+  --progress       show the live phase in an interactive terminal
   -q, --quiet      omit progress
   --dry-run        print Unity arguments and run nothing
 
@@ -60,6 +60,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import kit_platform as platform
 import kit_help
+from kit_progress import LiveProgress, phase_line, result_lines, total_line, supports_live_output
 from kit_help import parts
 
 import kit_report as reporter
@@ -145,7 +146,7 @@ class Options:
         self.exact = []
         self.timeout, self.pool_size = 0, 0
         self.max_editors = None
-        self.all = self.dry_run = self.errors = self.until_done = self.json = False
+        self.details = self.all = self.dry_run = self.errors = self.until_done = self.json = False
         self.wait, self.progress = True, 'auto'
         args = iter(argv)
         seen = set()
@@ -184,6 +185,7 @@ class Options:
                 if self.progress not in ('auto', setting):
                     die('--progress and -q contradict')
                 self.progress = setting
+            elif arg == '--details': self.details = True
             elif arg == '--all': self.all = True
             elif arg == '--no-wait': self.wait = False
             elif arg == '--dry-run': self.dry_run = True
@@ -211,7 +213,7 @@ class Options:
             if self.command in ('status', 'kill', 'pool') and self.has_scope():
                 die(f"{self.command} doesn't take a scope")
             if self.all and self.command != 'kill': die(f"{self.command} doesn't support --all")
-            if seen.intersection(('--timeout', '--no-wait', '--progress', '-q', '--quiet')):
+            if seen.intersection(('--timeout', '--no-wait', '--progress', '-q', '--quiet', '--details')):
                 die(f"{self.command} doesn't take run options")
             if self.command in ('report', 'log') and (self.namespaces or self.categories or self.assemblies or self.names_file):
                 die(f'{self.command} takes a platform and names (report) or --errors (log), no other scope')
@@ -280,6 +282,8 @@ class Scope:
                             if (not restriction or re.search(restriction, name))
                             and (not excluded or not re.search(excluded, name))]
             if restriction:
+                # UTF splits the argument on semicolons before compiling each expression.
+                restriction = re.sub(r'((?:\\\\)*)\\?;', r'\1\\x3B', restriction)
                 self.unity_filter = (f'(?={restriction})(?:{self.unity_filter})'
                                      if self.unity_filter else restriction)
             if excluded:
@@ -317,6 +321,50 @@ def snapshot(src):
     if index.returncode: return ''
     index_path = Path(index.stdout.strip())
     if not index_path.is_absolute(): index_path = src / index_path
+    cache = Path(platform.cache_path('kit-unity')) / platform.project_key(src) / 'snapshot'
+    stamp = snapshot_stamp(src, index_path)
+    if stamp:
+        fields = read(cache).split()
+        if (len(fields) == 2 and fields[0] == stamp and re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', fields[1])
+                and not git(src, 'cat-file', '-e', fields[1] + '^{tree}').returncode):
+            return fields[1]
+    tree = build_snapshot(src, index_path)
+    if tree and stamp:
+        with contextlib.suppress(OSError):
+            atomic_text(cache, stamp + ' ' + tree)
+    return tree
+
+
+def snapshot_stamp(src, index_path):
+    # POSIX ctime catches in-place rewrites even when the writer restores size and mtime.
+    if os.name == 'nt':
+        return ''
+    files = subprocess.run(['git', '-C', str(src), 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if files.returncode:
+        return ''
+    try:
+        digest = hashlib.sha256(index_path.read_bytes() if index_path.is_file() else b'')
+        base = os.fsencode(src)
+        for name in files.stdout.split(b'\0'):
+            if not name:
+                continue
+            digest.update(name + b'\0')
+            try:
+                info = os.lstat(os.path.join(base, name))
+            except FileNotFoundError:
+                digest.update(b'missing\0')
+                continue
+            if stat.S_ISDIR(info.st_mode) or info.st_ctime_ns % 1_000_000_000 == 0:
+                return ''
+            digest.update(str((info.st_dev, info.st_ino, info.st_mode, info.st_size,
+                               info.st_mtime_ns, info.st_ctime_ns)).encode() + b'\0')
+        return digest.hexdigest()
+    except OSError:
+        return ''
+
+
+def build_snapshot(src, index_path):
     with tempfile.TemporaryDirectory(prefix='kit-unity-index-') as folder:
         target = Path(folder) / 'index'
         env = dict(os.environ, GIT_INDEX_FILE=str(target))
@@ -395,7 +443,20 @@ def same_content(source, target):
             if not a: return True
 
 
+if sys.platform == 'darwin':
+    import ctypes
+    _clonefile = ctypes.CDLL('/usr/lib/libSystem.B.dylib').clonefile
+else:
+    _clonefile = None
+
+
+def clone_file(source, target):
+    return _clonefile is not None and _clonefile(os.fsencode(source), os.fsencode(target), 0) == 0
+
+
 def copy_content(source, target):
+    if clone_file(source, target):
+        return
     with source.open('rb') as left, target.open('wb') as right:
         while True:
             check_stop()
@@ -405,11 +466,170 @@ def copy_content(source, target):
     shutil.copystat(source, target)
 
 
-def mirror_manifest(path, project):
+TEST_FRAMEWORK = 'com.unity.test-framework'
+FILTER_SOURCE = Path('UnityEngine.TestRunner/TestRunner/RuntimeTestRunnerFilter.cs')
+
+
+TREE_SOURCE = Path('UnityEditor.TestRunner/TestRun/Tasks/BuildTestTreeTask.cs')
+TREE_BUILD = '            var buildSettings = UnityTestAssemblyBuilder.GetNUnitTestBuilderSettings(m_TestPlatform);'
+SCOPED_DISCOVERY = """            var scope = Environment.GetEnvironmentVariable("KIT_UNITY_DISCOVERY_ASSEMBLIES");
+            var filters = testJobData.executionSettings.filters;
+            if (m_TestPlatform == TestPlatform.EditMode && !String.IsNullOrEmpty(scope) && filters?.Length == 1
+                && filters[0].assemblyNames != null && filters[0].assemblyNames.SequenceEqual(scope.Split(';'), StringComparer.OrdinalIgnoreCase))
+            {
+                var candidates = new System.Collections.Generic.HashSet<string>(filters[0].assemblyNames, StringComparer.OrdinalIgnoreCase);
+                // Keep assemblies that can supply derived fixtures or cases for one of the selected types.
+                var loaded = AppDomain.CurrentDomain.GetAssemblies().Where(a => !a.IsDynamic).ToArray();
+                int count;
+                do
+                {
+                    count = candidates.Count;
+                    foreach (var a in loaded)
+                        if (!candidates.Contains(a.GetName().Name) && a.GetReferencedAssemblies().Any(r => candidates.Contains(r.Name)))
+                            candidates.Add(a.GetName().Name);
+                } while (count != candidates.Count);
+                var selected = assemblies.Where(a => candidates.Contains(a.GetName().Name)).ToArray();
+                if (selected.Length > 0)
+                    assemblies = selected;
+            }
+"""
+
+
+# The per-run list is scoped by assembly and exact leaf name, including parameterized NUnit names.
+NET_CASE_FILTER = r"""
+        [Serializable]
+        private sealed class CompletedCases
+        {
+            public string[] cases;
+        }
+
+        private sealed class CompletedCaseFilter : FullNameFilter
+        {
+            private readonly HashSet<string> cases;
+            private readonly Dictionary<ITest, HashSet<string>> uniqueByRoot = new Dictionary<ITest, HashSet<string>>();
+
+            internal CompletedCaseFilter(string path) : base("")
+            {
+                var data = UnityEngine.JsonUtility.FromJson<CompletedCases>(System.IO.File.ReadAllText(path));
+                cases = new HashSet<string>(data.cases, StringComparer.Ordinal);
+            }
+
+            private static string CaseKey(ITest test)
+            {
+                return test.TypeInfo?.Assembly.GetName().Name + "\t" + test.FullName;
+            }
+
+            public override bool Match(ITest test)
+            {
+                if (test.IsSuite || !cases.Contains(CaseKey(test))) return false;
+                var root = test;
+                for (var node = test; node != null; node = node.Parent)
+                {
+                    if (node.RunState != RunState.Runnable) return false;
+                    root = node;
+                }
+                if (!uniqueByRoot.TryGetValue(root, out var unique))
+                {
+                    unique = new HashSet<string>(StringComparer.Ordinal);
+                    var duplicates = new HashSet<string>(StringComparer.Ordinal);
+                    var pending = new Stack<ITest>();
+                    pending.Push(root);
+                    while (pending.Count > 0)
+                    {
+                        var node = pending.Pop();
+                        if (node.IsSuite)
+                            foreach (var child in node.Tests) pending.Push(child);
+                        else
+                        {
+                            var key = CaseKey(node);
+                            if (cases.Contains(key) && !unique.Add(key)) duplicates.Add(key);
+                        }
+                    }
+                    unique.ExceptWith(duplicates);
+                    uniqueByRoot.Add(root, unique);
+                }
+                return unique.Contains(CaseKey(test));
+            }
+        }
+
+        private static readonly Lazy<CompletedCaseFilter> completedCases = new Lazy<CompletedCaseFilter>(() =>
+        {
+            var path = Environment.GetEnvironmentVariable("KIT_UNITY_COMPLETED_CASES");
+            return String.IsNullOrEmpty(path) ? null : new CompletedCaseFilter(path);
+        });
+
+"""
+
+
+def assembly_first_framework(src, mirror, editor, requested):
+    """Reuse the editor's built-in package in this mirror with its cheap assembly predicate first."""
+    logs = mirror / 'Logs'
+    if not requested and not any(logs.glob('kit-test-framework-*')):
+        return None
+    packages = src / 'Packages'
+    if (packages.is_symlink() or (packages / 'packages-lock.json').is_symlink()
+            or (packages / TEST_FRAMEWORK).exists() or not (packages / 'packages-lock.json').is_file()):
+        return None
+    locked = json.loads((packages / 'packages-lock.json').read_bytes()).get('dependencies', {}).get(TEST_FRAMEWORK, {})
+    declared = json.loads((packages / 'manifest.json').read_bytes()).get('dependencies', {})
+    if locked.get('source') != 'builtin' or declared.get(TEST_FRAMEWORK) != locked.get('version'):
+        return None
+    builtin = Path(platform.editor_data(editor)) / 'Resources/PackageManager/BuiltInPackages' / TEST_FRAMEWORK
+    if not (builtin / FILTER_SOURCE).is_file() or json.loads((builtin / 'package.json').read_bytes())['version'] != locked['version']:
+        return None
+    source = (builtin / FILTER_SOURCE).read_text(encoding='utf-8-sig')
+    group = '            AddFilters(filters, groupNames, OptimizedGroupFilter);'
+    assembly = '            AddFilters(filters, assemblyNames, s => new AssemblyNameFilter(s));'
+    original = group + '\n' + assembly
+    if source.count(original) != 1:
+        return None
+    modified = source.replace(original, assembly + '\n' + group)
+    method = '        private static FullNameFilter OptimizedGroupFilter(string s)'
+    if source.count(method) == 1:
+        modified = modified.replace(method, NET_CASE_FILTER + method).replace(assembly, assembly +
+            '\n            if (completedCases.Value != null) filters.Add(new NotFilter(completedCases.Value));')
+    revision = (src / 'ProjectSettings/ProjectVersion.txt').read_bytes()
+    patches = {FILTER_SOURCE: modified}
+    if (builtin / TREE_SOURCE).is_file():
+        tree = (builtin / TREE_SOURCE).read_text(encoding='utf-8-sig')
+        if tree.count(TREE_BUILD) == 1:
+            patches[TREE_SOURCE] = tree.replace(TREE_BUILD, SCOPED_DISCOVERY + TREE_BUILD)
+    key = hashlib.sha256(str(builtin).encode() + revision + b'\0'.join(t.encode() for t in patches.values())).hexdigest()[:20]
+    target = logs / ('kit-test-framework-' + key)
+    if target.exists() or target.is_symlink():
+        if target.is_symlink() or not (target / FILTER_SOURCE).is_file():
+            return None
+        return target if all((target / path).is_file() and (target / path).read_text(encoding='utf-8') == content
+                             for path, content in patches.items()) else None
+    if not requested:
+        return None
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        staged = Path(temp) / 'package'
+        shutil.copytree(builtin, staged)
+        for path, content in patches.items():
+            patched = staged / path
+            patched.chmod(patched.stat().st_mode | stat.S_IWUSR)
+            patched.write_text(content, encoding='utf-8')
+        staged.rename(target)
+    print('filter  · prepared assembly-first Unity Test Framework in the mirror')
+    return target
+
+
+def mirror_manifest(path, project, framework=None):
     raw = path.read_bytes()
     manifest = json.loads(raw)
     changed = False
     dependencies = manifest.get('dependencies', {})
+    framework_version = json.loads((framework / 'package.json').read_bytes())['version'] if framework else None
+    if path.name == 'packages-lock.json':
+        entry = dependencies.get(TEST_FRAMEWORK, {})
+        if framework and entry.get('source') == 'builtin' and entry.get('version') == framework_version:
+            entry.update(version='file:' + framework.as_posix(), source='local')
+            return (json.dumps(manifest, indent=2, ensure_ascii=False) + '\n').encode()
+        return None
+    if framework and dependencies.get(TEST_FRAMEWORK) == framework_version:
+        dependencies[TEST_FRAMEWORK] = 'file:' + framework.as_posix()
+        changed = True
     for name, version in dependencies.items():
         if not isinstance(version, str) or not version.startswith('file:') or os.path.isabs(version[5:]):
             continue
@@ -421,7 +641,7 @@ def mirror_manifest(path, project):
         return (json.dumps(manifest, indent=2, ensure_ascii=False) + '\n').encode()
 
 
-def sync_mirror(src, mirror, tree=''):
+def sync_mirror(src, mirror, tree='', framework=None):
     started = time.monotonic()
     held = read(mirror / 'Logs' / 'last-src')
     if held and held != str(src): print(f'sync    the mirror held {held} — copying what differs')
@@ -433,6 +653,7 @@ def sync_mirror(src, mirror, tree=''):
     tracked = set(listed.stdout.split('\0')) if listed is not None and not listed.returncode else None
     copied = 0
     next_stop_check = started
+    packages_dir = Path('Packages')
 
     def sync_dir(source, target, relative=Path()):
         nonlocal copied, next_stop_check
@@ -450,8 +671,8 @@ def sync_mirror(src, mirror, tree=''):
                 next_stop_check = now + 0.1
             rel, destination = relative / name, target / name
             if excluded(rel): continue
-            if rel.as_posix() == 'Packages/manifest.json' and source_path.is_file():
-                manifest = mirror_manifest(source_path, src)
+            if relative == packages_dir and (name == 'manifest.json' or framework and name == 'packages-lock.json') and source_path.is_file():
+                manifest = mirror_manifest(source_path, src, framework)
                 if manifest is not None:
                     if destination.is_symlink() or not destination.is_file() or destination.read_bytes() != manifest:
                         remove(destination)
@@ -491,7 +712,11 @@ def sync_mirror(src, mirror, tree=''):
     if tree:
         write(mirror / 'Logs' / 'last-tree', tree)
     write(mirror / 'Logs' / 'last-src', src)
-    print(f'sync    ✓ {copied} {"file" if copied == 1 else "files"} · {fmt(time.monotonic() - started)}')
+    count = f'{copied} {"file" if copied == 1 else "files"}'
+    if os.environ.get('GT_RUN_ID'):
+        print(f'sync    ✓ {count} · {fmt(time.monotonic() - started)}')
+    else:
+        print(phase_line('Sync mirror', count + ' copied'))
     return copied
 
 
@@ -578,6 +803,7 @@ class Run:
         self.command_details = {}
         self.scope = None
         self.started = int(time.time())
+        self.started_monotonic = time.monotonic()
 
     def members(self):
         return [self.primary, *sorted((path for path in self.primary.parent.glob(self.primary.name + '-*')
@@ -627,7 +853,10 @@ class Run:
         if pressure is None or pressure >= 4:
             cap = 1
         self.primary.parent.mkdir(parents=True, exist_ok=True)
-        self.tree = snapshot(self.src)
+        candidates = [self.primary] if self.pinned else self.members()
+        # An empty mirror copies every file. The next sync establishes a tree after comparing the bytes.
+        if any((member / 'ProjectSettings').is_dir() for member in candidates):
+            self.tree = snapshot(self.src)
         said = False
         while True:
             check_stop()
@@ -713,15 +942,10 @@ class Run:
             if not self.take(self.primary / 'Logs' / '.run.lock'): die('the mirror is busy — make the pool when it is idle')
         configured = self.options.max_editors or platform.configured_max_editors(self.primary)
         effective = platform.max_editors(self.primary, configured)
-        copy_file = shutil.copy2
-        if sys.platform == 'darwin':
-            import ctypes
-            clone = ctypes.CDLL('/usr/lib/libSystem.B.dylib').clonefile
-
-            def copy_file(source, destination):
-                if clone(os.fsencode(source), os.fsencode(destination), 0) == 0:
-                    return destination
-                return shutil.copy2(source, destination)
+        def copy_file(source, destination):
+            if clone_file(source, destination):
+                return destination
+            return shutil.copy2(source, destination)
 
         for number in range(2, self.options.pool_size + 1):
             check_stop()
@@ -878,7 +1102,7 @@ class Run:
         self.acquire()
         revision = git(self.src, 'rev-parse', '--short', 'HEAD').stdout.strip() or '?'
         branch = git(self.src, 'branch', '--show-current').stdout.strip() or 'detached'
-        dirty = ' +dirty' if git(self.src, 'status', '--porcelain').stdout.strip() else ''
+        dirty = ' +dirty' if git(self.src, '--no-optional-locks', 'status', '--porcelain').stdout.strip() else ''
         label = f'{self.scope.platform}' + (f' · {self.scope.filter}' if self.scope.filter else '')
         print(f'kit-unity · {label} · {branch} @ {revision}{dirty}', flush=True)
         write(self.lock / 'label', f'{label} · {branch} @ {revision}{dirty}')
@@ -889,10 +1113,19 @@ class Run:
         # An already synchronized checkout needs no Git-history walk. sync_mirror still compares
         # changed timestamps and Git-ignored inputs by content, including restored size/mtime.
         previous = read(self.mirror / 'Logs' / 'last-tree')
-        if not self.tree or previous != self.tree or read(self.mirror / 'Logs' / 'last-src') != str(self.src):
+        changed_checkout = (read(self.mirror / 'Logs' / 'last-src') != str(self.src)
+                            or bool(previous) and previous != self.tree)
+        if changed_checkout and (self.mirror / 'Library').is_dir():
             dated = date_sources(self.src)
             if dated: print(f'mtime   ✓ {dated} files dated by their last commit')
-        sync_mirror(self.src, self.mirror, self.tree)
+        requested = (os.environ.get('GT_RUN_ID') and self.scope.platform == 'EditMode' and self.scope.assembly_names
+                     and (self.scope.unity_filter or os.environ.get('GT_SELECTION_NET_CASES')))
+        try:
+            framework = assembly_first_framework(self.src, self.mirror, editor, requested)
+        except (OSError, ValueError) as error:
+            print(f'filter  · using the original Unity Test Framework ({error})')
+            framework = None
+        sync_mirror(self.src, self.mirror, self.tree, framework)
         for path in (log, results):
             with contextlib.suppress(FileNotFoundError): path.unlink()
         ordered = self.run_dir / 'ordered-names.txt' if self.scope.ordered else None
@@ -900,7 +1133,11 @@ class Run:
         self.board(dict(phase='running'))
         args = self.scope.arguments(self.mirror, self.run_dir, ordered)
         launched = time.monotonic()
-        self.child = subprocess.Popen(platform.command(editor, *args), cwd=self.mirror,
+        discovery = self.scope.assembly_names if requested and framework and all(
+            re.fullmatch(r'[\w.-]+', name) for name in self.options.assemblies) else ''
+        env = dict(os.environ, KIT_UNITY_DISCOVERY_ASSEMBLIES=discovery,
+                   KIT_UNITY_COMPLETED_CASES=os.environ.get("GT_SELECTION_NET_CASES", "") if discovery else "")
+        self.child = subprocess.Popen(platform.command(editor, *args), cwd=self.mirror, env=env,
                                       stdout=sys.stderr if options.json else None)
         self.child_identity = child_identity = identity(self.child.pid)
         write(self.lock / 'unity', self.child.pid)
@@ -911,7 +1148,8 @@ class Run:
         duration_path = self.primary / 'Logs' / 'durations'
         expected = next((line.split()[1] for line in read(duration_path).splitlines() if line.split()[:1] == [self.scope.key()]), '')
         if expected: write(self.lock / 'expect', expected)
-        next_progress, last_phase, next_board, timed_out = 0, '', 0, False
+        last_phase, next_board, timed_out = '', 0, False
+        live = LiveProgress(sys.stdout) if options.progress != "off" and not options.json and supports_live_output(sys.stdout) else None
         phases = log_phases(log)
         while self.child.poll() is None:
             check_stop()
@@ -924,14 +1162,16 @@ class Run:
             phase = next(phases)
             line = f'{phase} · {fmt(took)}' + (f' of ~{fmt(float(expected))}' if expected else '')
             if phase != last_phase: write(self.lock / 'phase', phase)
-            if options.progress != 'off' and (phase != last_phase or took >= next_progress):
-                print('unity   ' + line, flush=True)
-                next_progress = took + 60
+            if live:
+                live.update(phase, took, show_time=False)
             if phase != last_phase or took >= next_board:
                 self.board(dict(phase=line))
                 next_board = took + 5
             last_phase = phase
             time.sleep(0.25)
+        if live:
+            live.write("")
+            live.flush()
         code = self.child.wait()
         elapsed = time.monotonic() - launched
         if code in (0, 2) and results.is_file() and not timed_out:
@@ -940,14 +1180,23 @@ class Run:
                 atomic_text(duration_path, '\n'.join([*rows[-499:], f'{self.scope.key()} {round(elapsed, 3)}']) + '\n')
         process_code = code
         code, lines = summarize(results, self.scope, self.run_dir / 'last-failed', code, elapsed, branch, revision + dirty,
-                                timed_out=timed_out, timeout=options.timeout, result=RUN_RESULT if options.json else None)
+                                timed_out=timed_out, timeout=options.timeout, result=RUN_RESULT if options.json else None,
+                                timings=options.json or bool(os.environ.get("GT_RUN_ID")))
         if options.json:
             RUN_RESULT.update(platform=self.scope.platform, unity_exit_code=process_code,
                               timed_out=timed_out, elapsed_seconds=elapsed, results_path=str(results))
-        if code == 3 and log.exists():
+        verbose = options.details or options.json or bool(os.environ.get("GT_RUN_ID"))
+        if code == 3 and verbose and log.exists():
             errors = reporter.errors(log)
             for line in (errors or log.read_text(encoding='utf-8', errors='replace').splitlines()[-30:]): print(line)
-        print('\n'.join(lines), flush=True)
+        if options.json or os.environ.get('GT_RUN_ID'):
+            print('\n'.join(lines), flush=True)
+        else:
+            if options.details:
+                for diagnostic in lines[:-1]:
+                    print(diagnostic)
+            print(*result_lines('Test result', lines[-1], color=supports_live_output(sys.stdout)), sep='\n')
+            print(total_line(time.monotonic() - self.started_monotonic), flush=True)
         write(self.run_dir / 'last-summary', f'{code}\n{lines[-1]}')
         self.board(dict(exit=code, finished=int(time.time()), summary=lines[-1], details='\n'.join(lines[:-1])))
         return code
@@ -991,7 +1240,7 @@ def atomic_text(path, content):
         with contextlib.suppress(FileNotFoundError): temporary.unlink()
 
 
-def summarize(results, scope, failures, code, elapsed, branch='detached', revision='?', timed_out=False, timeout=0, result=None):
+def summarize(results, scope, failures, code, elapsed, branch='detached', revision='?', timed_out=False, timeout=0, result=None, timings=True):
     atomic_text(failures, scope.platform + '\n!retry-unavailable\n')
     if timed_out:
         return 5, [f'✗ timed out after {fmt(timeout)} · Unity killed']
@@ -1005,7 +1254,7 @@ def summarize(results, scope, failures, code, elapsed, branch='detached', revisi
         inconclusive = int(run.get('inconclusive', 0))
         if min(total, passed, failed, skipped, inconclusive) < 0 or passed + failed + skipped + inconclusive > total: raise ValueError('invalid test counts')
     except (OSError, ET.ParseError, KeyError, ValueError):
-        return 3, [f'  results: {results}', '✗ run never started or results are unreadable · Unity ' + fmt(elapsed)]
+        return 3, [f'  results: {results}', '✗ run never started or results are unreadable' + (' · Unity ' + fmt(elapsed) if timings else '')]
     if result is not None:
         result['counts'] = dict(total=total, passed=passed, failed=failed, skipped=skipped, inconclusive=inconclusive)
     cases = list(run.iter('test-case'))
@@ -1026,7 +1275,9 @@ def summarize(results, scope, failures, code, elapsed, branch='detached', revisi
     lines.extend('  ✗ matched nothing · ' + name for name in unmatched)
     try: test_time = fmt(float(run.get('duration', 'nan')))
     except (ValueError, OverflowError): test_time = '?'
-    suffix = (f' · ⊘ {skipped} ignored' if skipped else '') + f' · tests {test_time} · Unity {fmt(elapsed)} · {branch} @ {revision}'
+    counts = f'{passed}/{total} passed' + (f' · {failed} failed' if failed else '')
+    counts += f' · {inconclusive} inconclusive' if inconclusive else ''
+    suffix = (f' · {skipped} skipped' if skipped else '') + (f' · tests {test_time} · Unity {fmt(elapsed)} · {branch} @ {revision}' if timings else '')
     suite_failure = any(node.get('result') in ('Failed', 'Inconclusive') for node in run.iter() if node.tag in ('test-run', 'test-suite'))
     if suite_failure and not failed and not broken:
         return 2, [*lines, f'✗ fixture or suite failed with {passed}/{total} passed tests' + suffix]
@@ -1045,11 +1296,11 @@ def summarize(results, scope, failures, code, elapsed, branch='detached', revisi
     if failed or broken or code:
         if broken and all(case.get('fullname') for case in broken):
             atomic_text(failures, '\n'.join([scope.platform, *(case.get('fullname') for case in broken)]))
-        return 2, [*lines, f'✗ {failed or len(broken)} failed out of {total}' + suffix]
+        return 2, [*lines, f'✗ {counts}' + suffix]
     if unmatched:
-        return 4, [*lines, f'✗ {passed}/{total}' + suffix + f' · {len(unmatched)} of the names matched nothing']
+        return 4, [*lines, f'✗ {counts}' + suffix + f' · {len(unmatched)} of the names matched nothing']
     atomic_text(failures, scope.platform + '\n')
-    return 0, [*lines, f'✓ {passed}/{total}' + suffix]
+    return 0, [*lines, f'✓ {counts}' + suffix]
 
 
 def watchdog(argv):

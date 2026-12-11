@@ -23,6 +23,8 @@ Whole project — or only the assemblies named
 
 Options
   --json       emit one JSON result on stdout; progress goes to stderr
+  --progress=jsonl  stream structured progress to stderr
+  --details    check/fix: list changed input paths and retained conditional imports and references
   --apply      edit the files, compile what was edited, put it all back if that fails
   --only       narrow to these references / namespaces / engine types / blockers
   --base REF   the base (or KIT_BASE, kit-test's too); by default the merge-base with the nearest
@@ -50,6 +52,7 @@ import glob
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import shlex
 import shutil
@@ -82,15 +85,68 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import kit_platform as platform
 import kit_help
 from kit_preview import confirm
+from kit_progress import phase_line, result_lines, total_line, JsonProgress, LiveProgress, styled, supports_live_output
+
+
+class CheckSummary:
+    def __init__(self):
+        self.started = time.monotonic()
+        self.result = None
+
+    def show(self, code, error):
+        result = self.result
+        if code == 130:
+            result = "! Interrupted"
+        elif error or result is None:
+            result = "✗ Check failed"
+        for line in result_lines("Check result", result, color=bool(LIVE)):
+            say(line)
+        say(total_line(time.monotonic() - self.started))
+
+
+LIVE = EVENTS = CHECK_SUMMARY = None
+STAGE = (None, None, None)
+STAGE_LOCK = threading.Lock()
+
+
+def stage(label, done=None, total=None):
+    global STAGE
+    if (LIVE or EVENTS) and STAGE != (label, done, total):
+        with STAGE_LOCK:
+            STAGE = (label, done, total)
+            if LIVE and label is None:
+                LIVE.write("")
+                LIVE.flush()
+        if EVENTS and label is not None:
+            counts = {} if total is None else {"done": done, "total": total}
+            EVENTS.emit("progress", phase=label, **counts)
+
+
+def animate(stop):
+    if EVENTS:
+        while not stop.wait(1):
+            EVENTS.emit("heartbeat")
+        return
+    started = time.monotonic()
+    while not stop.is_set():
+        with STAGE_LOCK:
+            label, done, total = STAGE
+            if label is not None:
+                status = label if total is None else f"{label} {done}/{total}"
+                if label == "Test single removals" and total is not None:
+                    status += " refs"
+                LIVE.update(status, time.monotonic() - started, show_time=CHECK_SUMMARY is None)
+        stop.wait(0.1)
 
 
 def die(message):
     sys.exit("✗ " + message)
 
 
-def setup(refresh=True):
+def setup(refresh=True, allow_missing_template=False):
     """Locate the compiler and the template rsp files. refs, usings and engine need them; core and reset do not."""
     global REPO, UNITY, UNITY_EXE, UNITY_DLL, CSC, DAG, TMP, BASE, DOTNET
+    stage("Locate compiler")
     try:
         project = open("ProjectSettings/ProjectVersion.txt", encoding="utf-8-sig").read()
     except OSError:
@@ -112,6 +168,9 @@ def setup(refresh=True):
     REPO = os.getcwd().replace(os.sep, "/")
     BASE = template_root()
     if BASE is None:
+        if allow_missing_template:
+            DAG = None
+            return
         if not refresh:
             die("no Library/Bee template here, in a worktree or in a kit-unity mirror — --plan cannot refresh it")
         result, failure, errors = recompile("refresh", "no Library/Bee here, in a worktree or in a kit-unity mirror")
@@ -130,7 +189,7 @@ def setup(refresh=True):
     DAG = os.path.dirname(max(editor_rsps, key=os.path.getmtime)).replace(os.sep, "/")
     if BASE != REPO:
         for path in ("Packages/manifest.json", "Packages/packages-lock.json"):
-            if read(path) != read(f"{BASE}/{path}"):
+            if not same_package_file(BASE, path, read(path)):
                 say(f"! {path} differs from {BASE}: package references come from there")
     TMP = tempfile.mkdtemp(prefix="kit-asm-")
     atexit.register(shutil.rmtree, TMP, ignore_errors=True)
@@ -153,6 +212,42 @@ def main_checkout():
 MIRROR = os.environ.get("UT_MIRROR") or platform.mirror_path(main_checkout())
 
 
+def mirror_framework(root):
+    """The private test framework actually resolved by this kit-unity mirror, if any."""
+    root = Path(root)
+    if not (root / "Logs/.kit-unity-mirror").is_file():
+        return None
+    try:
+        lock = json.loads((root / "Packages/packages-lock.json").read_bytes())
+        entry = lock["dependencies"]["com.unity.test-framework"]
+        path = Path(entry["version"].removeprefix("file:"))
+        if (entry["source"] == "local" and not path.is_symlink() and path.parent == root.absolute() / "Logs"
+                and re.fullmatch(r"kit-test-framework-[0-9a-f]{20}", path.name) and path.is_dir()):
+            return path
+    except (OSError, KeyError, ValueError):
+        pass
+    return None
+
+
+def same_package_file(root, path, expected):
+    actual = read(f"{root}/{path}")
+    if actual == expected:
+        return True
+    framework = mirror_framework(root)
+    if framework and actual and expected:
+        try:
+            normalized = json.loads(actual)
+            version = json.loads((framework / "package.json").read_bytes())["version"]
+            if path.endswith("/packages-lock.json"):
+                normalized["dependencies"]["com.unity.test-framework"].update(source="builtin", version=version)
+            elif normalized["dependencies"].get("com.unity.test-framework") == "file:" + framework.as_posix():
+                normalized["dependencies"]["com.unity.test-framework"] = version
+            return normalized == json.loads(expected)
+        except (OSError, KeyError, ValueError):
+            pass
+    return False
+
+
 @functools.lru_cache(None)
 def template_root():
     """The checkout whose Library/Bee rsp files serve as the template, or None when none has one. An agent's
@@ -165,7 +260,7 @@ def template_root():
     built = [root for root in dict.fromkeys([os.getcwd(), *worktrees, *mirrors])
              if glob.glob(f"{glob.escape(root)}/Library/Bee/artifacts/*.dag/*.rsp")]
     lock = read("Packages/packages-lock.json")
-    same = [root for root in built if read(f"{root}/Packages/packages-lock.json") == lock]
+    same = [root for root in built if same_package_file(root, "Packages/packages-lock.json", lock)]
     usual = [root for root in built if root in (os.getcwd(), (worktrees or [os.getcwd()])[0])]
     return (same or usual or [None])[0]
 
@@ -197,7 +292,7 @@ def verify_edits(edited):
     owners = sorted({home[owner] for path in edited if (owner := owner_dir(path, dirs))})
     names = [name for name, entry in info.items() if entry["dir"] in owners]
     with cf.ThreadPoolExecutor(JOBS) as pool:
-        results = run_all(pool, compile_run, names, "Compile edited assemblies", lambda result: result[0] is False, "failed")
+        results = run_all(pool, compile_run, names, "Compile edits", lambda result: result[0] is False, "failed", hit_marker="✗")
     if any(ok is None for ok, _ in results):
         say(f"! verify · an edited assembly has no rsp in the template · the edits are not verified, {plural(restore_edits(), 'file')} put back")
         return False
@@ -282,6 +377,7 @@ def recompile(label, reason):
     if holder == "batch":
         die(f"{reason} and a batch-mode Unity holds the project · let it finish")
     started = time.time()
+    stage(f"Unity {label}")
     pad = f"{label:<9} "
     if holder == "editor":
         say(f"{pad}{reason} · focusing Unity to recompile")
@@ -298,7 +394,7 @@ def recompile(label, reason):
         failure = f"the batch-mode compile failed (exit {code}) · see {log}"
     if code != 0:
         return "failed", failure, list(dict.fromkeys(re.findall(r"^\s*(\S.*error CS\d+.*)$", text, re.M)))
-    say(f"{pad}✓ recompiled · {fmt(time.time() - started)}")
+    say(f"✓ Unity {label} · recompiled" + phase_time(time.time() - started))
     return "ok", "", []
 
 
@@ -324,8 +420,9 @@ def batch_compile(log, label="refresh"):
             done, total = map(int, step)
         if total and re.search(rb"^\*\*\* Tundra build ", chunk, re.M):  # an incremental build skips the last steps
             done = total - 1
+        stage(f"Unity {label}", min(done + 1, total) if total else None, total or None)
         line, milestone = bee_progress(done, total, time.time() - started, label)
-        if milestone > shown:
+        if milestone > shown and not LIVE:
             shown = milestone
             say(line)
     return unity.returncode
@@ -334,10 +431,10 @@ def batch_compile(log, label="refresh"):
 def bee_progress(done, total, elapsed, label="refresh"):
     """(the progress line, a key that changes once per quarter) for Bee's last [done/total] step."""
     if not total:
-        return f"{label:<9} starting Unity · {fmt(elapsed)}", -1
+        return f"{label:<9} starting Unity" + phase_time(elapsed), -1
     done = min(done + 1, total)  # Bee numbers its steps from 0
-    return (f"{label:<9} {done}/{total} {done * 100 // total:>3}% · "
-            + ("finishing · " if done == total else "") + f"{fmt(elapsed)}",
+    return (f"{label:<9} {done}/{total} {done * 100 // total:>3}%"
+            + (" · finishing" if done == total else "") + phase_time(elapsed),
             done * 4 // total)
 
 
@@ -354,6 +451,10 @@ def fmt(sec):
     return f"{int(sec // 60)}m{int(sec % 60):02d}s" if sec >= 60 else f"{sec:.0f}s"
 
 
+def phase_time(seconds):
+    return "" if CHECK_SUMMARY else f" · {fmt(seconds)}"
+
+
 def short(name):
     return name
 
@@ -364,7 +465,7 @@ def plural(count, one, many=None):
 
 
 def assemblies(count):
-    return plural(count, "assembly", "assemblies")
+    return f"{count} asm"
 
 
 def unity_version():
@@ -404,22 +505,31 @@ def say(message):
     print(message, flush=True, file=REPORT)
 
 
-def run_all(pool, fn, items, label, hit=lambda result: False, hit_label="found"):
-    """pool.map with progress at quarter milestones and a final summary."""
+def phase_result(marker, label, outcome, started):
+    say(phase_line(label, outcome, marker, color=bool(LIVE)) + phase_time(time.time() - started))
+
+
+def compiled_summary(results):
+    compiled = sum(ok is True for ok, _ in results)
+    failed = sum(ok is False for ok, _ in results)
+    skipped = len(results) - compiled - failed
+    return (f"{assemblies(compiled)} compiled" + (f" · {failed} failed" if failed else "")
+            + (f" · {skipped} skipped" if skipped else ""))
+
+
+def run_all(pool, fn, items, label, hit=lambda result: False, hit_label="with findings", unit="assembly", hit_marker="✓", summary=None):
+    """Run items in parallel, preserving their order and reporting completed work."""
     items = list(items)
     total = len(items)
     results = [None] * total
     if not total:
         return results
     started = time.time()
-    last_milestone = 0
-    say(f"⏳ {label} 0/{total}")
+    stage(label, 0, total)
     results[0] = fn(items[0])
     done, hits = 1, int(bool(hit(results[0])))
+    stage(label, done, total)
     pending = {pool.submit(fn, item): index for index, item in enumerate(items) if index}
-
-    def draw(mark="⏳ "):
-        return f"{mark}{label} {done}/{total} · {hit_label} {hits} · {time.time() - started:.0f} s"
 
     while pending:
         finished, _ = cf.wait(pending, timeout=0.25, return_when=cf.FIRST_COMPLETED)
@@ -427,19 +537,32 @@ def run_all(pool, fn, items, label, hit=lambda result: False, hit_label="found")
             result = results[pending.pop(future)] = future.result()
             done += 1
             hits += bool(hit(result))
-        milestone = done * 4 // total
-        if done < total and milestone > last_milestone:
-            last_milestone = milestone
-            say(draw())
-    say(draw("✓ "))
+        stage(label, done, total)
+    stage(None)
+    outcome = f" · {hits} {hit_label}" if hits else ""
+    checked = assemblies(total) if unit == "assembly" else plural(total, unit)
+    marker = hit_marker if hits else "✓"
+    phase_result(marker, label, summary(results) if summary else checked + outcome, started)
     return results
 
 
 def load():
     """({assembly name: its path, directory and parsed asmdef}, {guid: assembly name})."""
+    stage("Read asmdefs")
     info, guid = {}, {}
     # what is on the disk, as Unity sees it: an agent tests a new assembly before it commits it
-    for path in on_disk("Assets/**/*.asmdef") + on_disk("Packages/**/*.asmdef"):
+    definitions, references = [], []
+    for folder in ("Assets", "Packages"):
+        for root, dirs, files in os.walk(folder, followlinks=True):
+            dirs[:] = [d for d in dirs if not d.startswith(".") and not d.endswith("~")]
+            for name in files:
+                if name.startswith("."):
+                    continue
+                if name.endswith(".asmdef"):
+                    definitions.append(os.path.join(root, name).replace(os.sep, "/"))
+                elif name.endswith(".asmref"):
+                    references.append(os.path.join(root, name).replace(os.sep, "/"))
+    for path in sorted(definitions):
         asmdef = json.load(open(path, encoding="utf-8-sig"))
         name = asmdef.get("name")
         if not isinstance(name, str) or not name or any(part in name for part in ("/", "\\", "\0")):
@@ -471,7 +594,7 @@ def load():
     UNSAFE.update(name for name, entry in info.items() if entry["d"].get("allowUnsafeCode"))
     ASMREF_DIRS.clear()
     SCRIPT_CACHE.clear()
-    for path in on_disk("Assets/**/*.asmref") + on_disk("Packages/**/*.asmref"):  # an .asmref hands its folder's scripts to the assembly it names
+    for path in sorted(references):  # an .asmref hands its folder's scripts to the assembly it names
         try:
             target = json.load(open(path, encoding="utf-8-sig"))["reference"]
         except (OSError, ValueError, KeyError):
@@ -482,13 +605,21 @@ def load():
     return info, guid
 
 
+def package_asmdefs(pattern):
+    root = template_root() or "."
+    folders = [Path(root) / "Library/PackageCache"]
+    framework = mirror_framework(root)
+    if framework:
+        folders.append(framework)
+    return [path for folder in folders for path in glob.glob(glob.escape(str(folder)) + "/**/" + pattern, recursive=True)]
+
+
 @functools.lru_cache(None)
 def foreign_asmdefs():
     """[(guid, assembly name, directory)] for registry packages in the template Library/PackageCache/.
     guid is None for one with no .meta yet
     (Unity has not imported it): a reference by its name still resolves."""
-    cache = f"{template_root() or '.'}/Library/PackageCache"
-    paths = glob.glob(f"{cache}/**/*.asmdef", recursive=True)
+    paths = package_asmdefs("*.asmdef")
     found = []
     for path in paths:
         try:
@@ -770,7 +901,7 @@ def rebuild(names):
     """Compile ref-only, in dependency order, every assembly of ours the named ones reach, so their
     references are this checkout's API, not the template's. One that fails leaves its template ref.dll."""
     closure = assembly_closure(names)
-    say(f"⏳ Prepare reference DLLs 0/{len(closure)} · including dependencies")
+    stage("Build ref DLLs", 0, len(closure))
     os.makedirs(f"{TMP}/ref", exist_ok=True)
     prune_refs()
     started, done, failed, new = time.time(), set(), [], []
@@ -783,14 +914,16 @@ def rebuild(names):
                     FRESH.setdefault(name, f"{TMP}/ref/{name}.dll")
                 else:
                     (new if ok is None else failed).append(name)
-            done |= set(level)
-    say(f"{'!' if failed or new else '✓'} Prepare reference DLLs {len(done)}/{len(closure)} · ready {len(closure.intersection(FRESH))}"
+                done.add(name)
+                stage("Build ref DLLs", len(done), len(closure))
+    stage(None)
+    phase_result("!" if failed or new else "✓", "Build ref DLLs", f"{len(closure.intersection(FRESH))} ready"
         + (f" · {len(new)} new, no rsp: {', '.join(map(short, new))}" if new else "")
-        + (f" · {len(failed)} do not compile, their template ref.dll is used" if failed else "") + f" · {time.time() - started:.0f} s")
+        + (f" · {len(failed)} failed (using template DLLs)" if failed else ""), started)
 
 
 def template_note():
-    return "" if BASE == REPO else f" · flags from {BASE}"
+    return "" if not BASE or BASE == REPO else f" · flags from {BASE}"
 
 
 def no_rsp():
@@ -844,11 +977,12 @@ def candidates(info, guid, check_profiles=False):
     return out, held
 
 
-def fingerprint(only, profiles=False):
+def input_snapshot(only, profiles=False):
     """Everything the result depends on: the sources Unity compiles (from the disk: git-ignored ones too), every
     asmdef, asmref and .meta under Assets and Packages, the plugin DLLs, Unity's rsp/ref.dll, this script, the
     name filter."""
     # .asmdef, .asmref and their .meta, ours, plugins' and embedded packages': the GUIDs references resolve by
+    stage("Check cache inputs")
     files = on_disk("Assets/**/*.cs") + on_disk("Packages/**/*.cs") + on_disk("Assets/**/*.asm?ef*") + on_disk("Packages/**/*.asm?ef*")
     files += on_disk("Assets/**/*.dll") + on_disk("Packages/**/*.dll")  # plugins the rsp files reference
     files += ["Packages/manifest.json", "Packages/packages-lock.json", "ProjectSettings/ProjectVersion.txt",
@@ -862,14 +996,23 @@ def fingerprint(only, profiles=False):
                 path = profile_input(line.replace("\\", "/"))
                 if path:
                     files.append(os.path.join(REPO, path))
-    digest = hashlib.sha1(repr(only).encode())
-    for path in sorted(set(files)):
+    root = Path.cwd()
+    inputs = {}
+    for path in sorted({Path(os.path.abspath(path)) for path in files}):
         try:
-            stat = os.stat(path)
+            stat = path.stat()
         except OSError:  # deleted since the listing
             continue
-        identity = file_sha(path) if os.name == "nt" else (stat.st_ino, stat.st_ctime_ns)
-        digest.update(f"{path}\0{stat.st_mtime_ns}\0{stat.st_size}\0{identity}\n".encode())
+        identity = file_sha(str(path)) if os.name == "nt" else (stat.st_ino, stat.st_ctime_ns)
+        label = path.relative_to(root) if path.is_relative_to(root) else path
+        inputs[label.as_posix()] = (stat.st_mtime_ns, stat.st_size, identity)
+    return inputs
+
+
+def cache_key(only, inputs):
+    digest = hashlib.sha1(repr(only).encode())
+    for item in inputs.items():
+        digest.update(repr(item).encode())
     return digest.hexdigest()
 
 
@@ -893,15 +1036,37 @@ def write_cache(cache):
     os.replace(temp, CACHE)
 
 
-CHANGED = "! the sources or Library/Bee changed during the run (Unity compiling?)"
+def changed_inputs(before, after, outcome, details=False):
+    paths = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
+    if not paths:
+        return ""
+    kinds = collections.Counter()
+    lines = []
+    for path in paths:
+        if "/Library/Bee/" in "/" + path:
+            kind = "Library/Bee"
+        elif path.endswith(".cs"):
+            kind = "C#"
+        else:
+            kind = Path(path).suffix or "other"
+        kinds[kind] += 1
+        if details:
+            status = "added" if path not in before else "removed" if path not in after else "modified"
+            lines.append(f"    {status}  {path}")
+    if len(kinds) == 1:
+        summary = plural(len(paths), f"{next(iter(kinds))} file") + " changed"
+    else:
+        groups = ", ".join(f"{count} {kind}" for kind, count in sorted(kinds.items()))
+        summary = f"{plural(len(paths), 'file')} changed ({groups})"
+    return "\n".join([f"{summary} · {outcome}", *lines])
 
 
-def cache_result(cache, slot, entry, before, after):
+def cache_result(cache, slot, entry, before, after, details=False):
     """Save the result, unless its inputs changed while it ran (before/after: their fingerprint at the start and
     now): Unity still compiling, after a merge say, rewrites Library/Bee under the run. The result then comes
     from a mix of the two: say so. (An edit checks the fingerprint again itself, right before it writes.)"""
-    if before != after:
-        say(f"{CHANGED} · not cached, rerun to be sure")
+    if message := changed_inputs(before, after, "uncached · rerun", details):
+        say(f"! {message}")
         return
     cache.pop(slot, None)  # the newest last: write_cache keeps the last CACHE_SLOTS
     cache[slot] = entry
@@ -913,7 +1078,8 @@ def refs(apply, names, targets=(), interactive=False):
     info, guid = load()
     only = resolve_names(names, info)
     say(f"kit-asm · {len(info)} asmdef · csc {unity_version()} · {JOBS} threads" + template_note())
-    key = fingerprint(only)
+    start = input_snapshot(only)
+    key = cache_key(only, start)
     cache = read_cache()
     entry = cache.get(repr(only), {})
     cached = entry.get("key") == key
@@ -921,7 +1087,7 @@ def refs(apply, names, targets=(), interactive=False):
         rebuild(only or list(info))
         final, skipped, held = scan(info, guid, only)
         entry = dict(key=key, final=final, skipped=skipped, held=held)
-        cache_result(cache, repr(only), entry, key, fingerprint(only))
+        cache_result(cache, repr(only), entry, start, input_snapshot(only))
     final, skipped, held = entry["final"], entry["skipped"], entry.get("held", {})
     if targets:
         final, held = ({name: kept for name, unused in found.items()
@@ -961,8 +1127,8 @@ def refs(apply, names, targets=(), interactive=False):
     removals = {name: final.get(name, []) + missing.get(name, []) for name in set(final) | set(missing)}
     if interactive and not apply and any(removals.values()):
         apply = confirm("Remove these references?")
-    if apply and removals and fingerprint(only) != key:  # changed during the run, or since the cached result
-        die(f"{CHANGED} · nothing edited, rerun")
+    if apply and removals and (message := changed_inputs(start, input_snapshot(only), "nothing edited, rerun")):
+        die(message)
     not_edited = apply_removals(info, guid, removals) if apply else []
     edited = [info[name]["path"] for name in removals if info[name]["path"] not in not_edited] if apply else []
     unverified = bool(edited) and not verify_edits(edited)
@@ -1107,22 +1273,25 @@ def check_profile_removals(name, refs):
 def scan(info, guid, only, check_profiles=False):
     """({assembly: [unused references]}, {skipped assembly: why}, {assembly with #if: [references not checked]})."""
     started = time.time()
-    say("⏳ Find reference candidates")
+    say("➤ References")
+    stage("Find candidates")
     cand, conditional = ({name: found for name, found in each.items() if not only or name in only} for each in candidates(info, guid, check_profiles))
     cand.update(conditional)
-    say(f"✓ Find reference candidates · found {plural(sum(map(len, cand.values())), 'reference')} in {assemblies(len(cand))}"
-        + f" · {time.time() - started:.0f} s")
+    stage(None)
+    phase_result("✓", "Find candidates", f"{plural(sum(map(len, cand.values())), 'ref')} in {assemblies(len(cand))}", started)
     skipped = {}
     with cf.ThreadPoolExecutor(JOBS) as pool:
         names = list(cand)
-        baseline = run_all(pool, compile_full, names, "Compile assemblies with original references", lambda result: result[0] is False, "failed")
+        baseline = run_all(pool, compile_full, names, "Compile baseline",
+                           lambda result: result[0] is not True, hit_marker="✗", summary=compiled_summary)
         for name, (ok, errors) in zip(names, baseline):
             if ok is None:
                 skipped[name] = no_rsp()
             elif not ok:
                 skipped[name] = errors[0] if errors else "does not compile unmodified"
         todo = [(name, ref) for name in cand if name not in skipped for ref in cand[name]]
-        unused = run_all(pool, lambda pair: compile_run(pair[0], [pair[1]])[0], todo, "Test individual reference removals", lambda ok: ok, "compile without reference")
+        unused = run_all(pool, lambda pair: compile_run(pair[0], [pair[1]])[0], todo, "Test single removals",
+                         summary=lambda rows: f"{sum(ok is True for ok in rows)} of {len(rows)} compiled without the ref")
         final, held = {}, {}
         for (name, ref), ok in zip(todo, unused):
             if ok:
@@ -1138,13 +1307,18 @@ def scan(info, guid, only, check_profiles=False):
                     kept.append(ref)
             return name, kept
 
-        settled = run_all(pool, settle, final.items(), "Test combined reference removals per assembly",
-                          lambda pair: len(pair[1]) < len(final[pair[0]]), "assemblies needing fewer removals")
+        settled = run_all(pool, settle, final.items(), "Test combined removals",
+                          summary=lambda rows: f"{plural(sum(len(refs) for _, refs in rows), 'ref')} removable together")
         final = {name: found for name, found in settled if found}
         if check_profiles and held:
             names = list(held)
+            def profile_summary(rows):
+                safe = sum(len(refs) for refs, _ in rows)
+                kept = sum(map(len, held.values())) - safe
+                return f"{plural(safe, 'safe removal')} · {plural(kept, 'ref')} kept"
+
             results = run_all(pool, lambda name: check_profile_removals(name, held[name]), names,
-                              "Compare Editor and Player DLLs", lambda pair: bool(pair[0]), "assemblies with safe removals")
+                              "Compare Editor/Player DLLs", summary=profile_summary)
             held = {}
             for name, (safe, unverified) in zip(names, results):
                 if safe:
@@ -1262,6 +1436,7 @@ def cached_unused():
 def core_graph(info, guid):
     """{assembly: [referenced assembly names]} for our assemblies, in .asmdef order; package GUIDs resolved where
     the package is on disk (load() maps them), otherwise left as GUID:… — still a block."""
+    stage("Map dependencies")
     return {name: [guid.get(ref[5:], ref) if ref.startswith("GUID:") else ref for ref in entry["d"].get("references", [])]
             for name, entry in info.items()}
 
@@ -1306,7 +1481,7 @@ def core(names, targets=()):
                     for name, found in blockers.items()}
     unused = cached_unused()
     bad = [name for name in checked if blockers[name]]
-    say(f"{'✓' if not bad else '!'} {len(good)} of {len(checked)} {'named' if names else 'noEngineReferences'} {'assembly' if len(checked) == 1 else 'assemblies'}"
+    say(f"{'✓' if not bad else '!'} {len(good)} of {len(checked)} {'named' if names else 'noEngineReferences'} asm"
         f" are core all the way down · {len(bad)} blocked" + (f" · only {', '.join(targets)}" if targets else "")
         + f" · {fmt(time.time() - T0)}")
     for name in good if not targets else []:
@@ -1403,13 +1578,14 @@ def usings(apply, names, listing, only=(), interactive=False):
     checked = [name for name in (resolve_names(names, info) if names else sorted(info)) if scripts(info[name]["dir"])]
     version, csc, analyzers = sdk_roslyn()
     say(f"kit-asm · {len(checked)} asmdef · csc .NET SDK {version} · {JOBS} threads" + template_note())
-    key, slot = f"{fingerprint(checked, profiles=True)} {version}", f"usings {checked!r}"
+    start = input_snapshot(checked, profiles=True)
+    key, slot = f"{cache_key(checked, start)} {version}", f"usings {checked!r}"
     cache = read_cache()
     cached = cache.get(slot, {}).get("key") == key
     if not cached:
         rebuild(checked)
         found, skipped = scan_usings(checked, csc, analyzers)
-        cache_result(cache, slot, dict(key=key, found=found, skipped=skipped), key, f"{fingerprint(checked, profiles=True)} {version}")
+        cache_result(cache, slot, dict(key=key, found=found, skipped=skipped), start, input_snapshot(checked, profiles=True))
     else:
         found, skipped = cache[slot]["found"], cache[slot]["skipped"]
     found = [tuple(item) for item in found]
@@ -1443,8 +1619,8 @@ def usings(apply, names, listing, only=(), interactive=False):
             editable[path].append(line)
     if interactive and not apply and any(drop_lines(text[path], set(lines)) is not None for path, lines in editable.items()):
         apply = confirm("Remove these using directives?")
-    if apply and editable and f"{fingerprint(checked, profiles=True)} {version}" != key:  # changed during the run, or since the cached result
-        die(f"{CHANGED} · nothing edited, rerun")
+    if apply and editable and (message := changed_inputs(start, input_snapshot(checked, profiles=True), "nothing edited, rerun")):
+        die(message)
     not_edited = apply_usings(editable) if apply else []
     edited = [path for path in editable if path not in not_edited] if apply else []
     unverified = bool(edited) and not verify_edits(edited)
@@ -1465,9 +1641,17 @@ def scan_usings(checked, csc, analyzers, files=None):
     lined = {name: "#line in its scripts: the analyzer's line numbers do not point at the file's lines" for name in checked
              if any(has_directive(open(path, encoding="utf-8-sig", errors="ignore").read(), "line") for path in scripts(OURS[name]))}
     checked = [name for name in checked if name not in lined]
+    def import_summary(rows):
+        counts = [sum(files is None or path in files for path, _ in lines) for _, lines, _ in rows]
+        flagged = sum(counts)
+        affected = sum(count > 0 for count in counts)
+        skipped = len(lined) + sum(not ok for ok, _, _ in rows)
+        return (f"{flagged} flagged" + (f" in {assemblies(affected)}" if affected else "")
+                + (f" · {skipped} skipped" if skipped else ""))
+
     with cf.ThreadPoolExecutor(JOBS) as pool:
-        results = run_all(pool, lambda name: unused_usings(name, csc, analyzers), checked, "Check assemblies for unused imports",
-                          lambda result: any(files is None or path in files for path, _ in result[1]))
+        results = run_all(pool, lambda name: unused_usings(name, csc, analyzers), checked, "Check unused imports",
+                          lambda result: not result[0] or bool(lined), hit_marker="!", summary=import_summary)
     found, skipped = [], dict(lined)
     for name, (ok, lines, errors) in zip(checked, results):
         if ok is None:
@@ -1667,14 +1851,14 @@ def plan_remaining_usings(info, targets, files, skipped, removed):
     candidates = {name: group for name, group in candidates.items() if any(indices for _, _, _, indices in group)}
     if not candidates:
         return {}
-    count = sum(len(indices) for group in candidates.values() for _, _, _, indices in group)
-    say(f"⏳ Checking {plural(count, 'remaining import')} for safe removal in {assemblies(len(candidates))}")
+    label = "Verify remaining imports"
+    stage(label, 0, len(candidates))
     directories = {name: tempfile.mkdtemp(dir=TMP) for name in candidates}
     analyzer = required_usings_analyzer(TMP)
     def probe(name):
         return probe_usings(name, candidates[name], directories[name], analyzer)
     with cf.ThreadPoolExecutor(JOBS) as pool:
-        results = run_all(pool, probe, candidates, "Check assemblies for safe import removals", bool)
+        results = run_all(pool, probe, candidates, label, summary=lambda rows: plural(sum(map(len, rows)), "safe removal"))
     return {name: hits for name, hits in zip(candidates, results) if hits}
 
 
@@ -1884,6 +2068,7 @@ def pick_base(found):
 def branch_changes(base=None):
     """(the files under Assets/ and Packages/ the branch changed, from its base to the disk — deleted ones and
     both sides of a rename included; the base, for the header)."""
+    stage("Diff branch")
     found, base = [], base or os.environ.get("KIT_BASE")
     candidates = [base] if base else [*BASES, "main", "master"]
     for ref in candidates:
@@ -1932,9 +2117,8 @@ def rewrite_references(text, references):
 
 
 def normalization_inputs():
-    cache = glob.escape(template_root() or ".") + "/Library/PackageCache"
     paths = on_disk("Assets/**/*.asm?ef*") + on_disk("Packages/**/*.asm?ef*")
-    paths += glob.glob(cache + "/**/*.asmdef*", recursive=True)
+    paths += package_asmdefs("*.asmdef*")
     return {path: file_sha(path) for path in paths + ["Packages/manifest.json", "Packages/packages-lock.json"]}
 
 
@@ -1983,7 +2167,7 @@ def normalize_refs(form, apply, base=None, as_json=False, interactive=False):
         say(f"kit-asm normalize-refs {form} · {base_note} · {assemblies(len(targets))}")
         for path in edits:
             say("    " + path)
-    summary = f"{plural(count, 'reference')} in {plural(len(edits), 'file')}"
+    summary = f"{plural(count, 'ref')} in {plural(len(edits), 'file')}"
     if before is not None and edits:
         say(f"Would normalize {summary}")
         apply = confirm("Normalize these references?")
@@ -2004,34 +2188,55 @@ def normalize_refs(form, apply, base=None, as_json=False, interactive=False):
             + (" · use --apply to write" if edits and not apply else ""))
 
 
-def report_check(apply, info, found, with_if, unused, missing, skipped, held, cached):
+def report_check(apply, info, found, with_if, unused, missing, skipped, held, cached, details=False):
+    stage(None)
     blocking = [item for item in found if tuple(item[:2]) not in with_if]
     refs_count = sum(map(len, unused.values())) + sum(map(len, missing.values()))
-    say(f"{'·' if apply and (blocking or refs_count) else '✗' if blocking or refs_count else '!' if skipped or with_if or held else '✓'} "
-        f"{'Fix findings' if apply else 'Check result'} · {plural(len(blocking), 'unnecessary using')} · {plural(refs_count, 'unused or missing reference')}"
-        + (f" · {assemblies(len(skipped))} not checked" if skipped else "") + (" · cached" if cached else "") + f" · {fmt(time.time() - T0)}")
-    if blocking:
-        print(f"usings · {len(blocking)}")
-        for path, line, directive in sorted(blocking):
-            print(f"    {os.path.basename(path)}:{line}: {directive}")
+    if blocking or refs_count:
+        say("➤ Removals")
+    for path, line, directive in sorted(blocking):
+        print(f"    {path}:{line}  {directive}")
     for name in sorted(set(unused) | set(missing)):
-        print(f"{short(name)} · {os.path.basename(info[name]['path'])}")
-        for ref in sorted(map(short, unused.get(name, []))) + [f"{ref} (missing)" for ref in sorted(missing.get(name, []))]:
-            print("    " + ref)
+        print(info[name]["path"])
+        for ref in sorted(unused.get(name, [])):
+            print(f"    unused: {ref}")
+        for ref in sorted(missing.get(name, [])):
+            print(f"    missing: {ref}")
+
+    retained = []
     if with_if:
-        print(f"imports held for conditional code · {len(with_if)}")
-        for path, line in sorted(with_if):
-            print(f"    {os.path.basename(path)}:{line}")
-    print_held(held)
-    if skipped:
-        print(f"not checked, does not block · {len(skipped)}")
-        for name, reason in sorted(skipped.items()):
-            print(f"    {short(name)} — {reason[:110]}")
+        retained.append(plural(len(with_if), "import"))
+    if held:
+        retained.append(f"{plural(sum(map(len, held.values())), 'ref')} in {assemblies(len(held))}")
+    if retained:
+        hint = "" if details else " · --details"
+        say("! Kept for #if · " + " · ".join(retained) + hint)
+        if details and with_if:
+            say("  Imports")
+            for path, line, directive in sorted(found):
+                if (path, line) in with_if:
+                    print(f"    {path}:{line}  {directive}")
+        if details and held:
+            say("  References")
+            for name, refs in sorted(held.items()):
+                print(f"    {name} → {', '.join(sorted(refs))}")
+    for name, reason in sorted(skipped.items()):
+        say(f"! Skipped {name} · {reason}")
+    issues = bool(blocking or refs_count)
+    counts = [plural(count, noun) for count, noun in ((len(blocking), "import"), (refs_count, "ref")) if count]
+    outcome = "remove " + " · ".join(counts) if issues else "no verified removals"
+    marker = ("·" if apply else "✗") if issues else "!" if skipped else "✓"
+    outcome += " · cached" if cached else ""
+    if CHECK_SUMMARY:
+        if not apply:
+            CHECK_SUMMARY.result = f"{marker} {outcome}"
+    else:
+        say(f"{marker} {'Fix findings' if apply else 'Check result'} · {outcome} · {fmt(time.time() - T0)}")
     JSON_RESULT.update(usings=[{"path": path, "line": line, "directive": directive, "held": (path, line) in with_if} for path, line, directive in found], unused=unused, missing=missing, held=held, skipped=skipped, cached=cached, applied=apply)
-    return bool(blocking or refs_count)
+    return issues
 
 
-def check(apply, base=None, interactive=False):
+def check(apply, base=None, interactive=False, details=False):
     """The branch's leftovers: report them (check) or remove them and compile the result (fix)."""
     setup()
     info, guid = load()
@@ -2039,16 +2244,22 @@ def check(apply, base=None, interactive=False):
     targets, files = touched(changed, info)
     if not targets:
         JSON_RESULT.update(base=LAST_BASE, assemblies=[], files=[], usings=[], unused={}, missing={}, held={}, skipped={}, applied=apply, edited=[])
-        say(f"✓ {'fix' if apply else 'check'} · {base_note} · the branch touches no assembly with scripts · {fmt(time.time() - T0)}")
+        if CHECK_SUMMARY:
+            CHECK_SUMMARY.result = f"✓ {base_note} · no affected scripts"
+        else:
+            say(f"✓ {'fix' if apply else 'check'} · {base_note} · no affected scripts · {fmt(time.time() - T0)}")
         return
     version, csc, analyzers = sdk_roslyn()
-    say(f"kit-asm {'fix' if apply else 'check'} · {base_note} · scope: {assemblies(len(targets))}, {plural(len(files), '.cs file')}"
-        f" · csc {unity_version()}, usings .NET SDK {version} · {JOBS} threads" + template_note())
+    say(f"{base_note} · {assemblies(len(targets))} · {plural(len(files), '.cs file')}")
+    if details:
+        say(f"Unity {unity_version()} · .NET SDK {version} · {JOBS} threads" + template_note())
+    elif BASE != REPO:
+        say(f"Compiler flags from {BASE}")
     # the base and the files it gives are part of the answer: the same assemblies against another base, or with
     # other changed files, report other usings
     scope_digest = hashlib.sha1(repr((LAST_BASE, sorted(files))).encode()).hexdigest()
-    start = fingerprint(targets, profiles=True)
-    key, slot = f"{start} {version} {scope_digest}", f"check {targets!r}"
+    start = input_snapshot(targets, profiles=True)
+    key, slot = f"{cache_key(targets, start)} {version} {scope_digest}", f"check {targets!r}"
     cache = read_cache()
     entry = cache.get(slot, {})
     cached = (entry.get("key") == key
@@ -2057,13 +2268,15 @@ def check(apply, base=None, interactive=False):
               and set(entry["unused"]) | set(entry["missing"]) <= set(targets))
     if not cached:
         rebuild(targets)
+        say("➤ Imports")
         diagnostics, using_skips = scan_usings(targets, csc, analyzers, files)
+        diagnostics = [item for item in diagnostics if item[1] in files]
         found = [(path, line, split_lines(read(path).decode("utf-8-sig", "ignore"))[line - 1][0].strip())
-                 for _, path, line in diagnostics if path in files]
+                 for _, path, line in diagnostics]
         with_if = sorted(held_using_lines(diagnostics, info))
     else:
         found, with_if, using_skips = entry["found"], entry["with_if"], entry["using_skips"]
-    conditional_lines = {tuple(item) for item in with_if}
+    conditional_lines = {(path, line) for path, line in with_if if path in files}
     editable = collections.defaultdict(list)
     for path, line, _ in found:
         if (path, line) not in conditional_lines:
@@ -2072,7 +2285,7 @@ def check(apply, base=None, interactive=False):
     confirmed = [(p, original_line(p, n, editable), directive) for hits in extra.values() for p, n, directive in hits]
     confirmed_lines = {(p, n) for p, n, _ in confirmed}
     held_usings = conditional_lines - confirmed_lines
-    findings = [item for item in found if tuple(item[:2]) not in confirmed_lines] + confirmed
+    findings = [tuple(item) for item in found if tuple(item[:2]) not in confirmed_lines] + confirmed
     compiled = [name for name in targets if name not in using_skips]
     JSON_RESULT.update(base=LAST_BASE, assemblies=targets, files=sorted(files))
     refs_ready = cached or not apply
@@ -2083,28 +2296,30 @@ def check(apply, base=None, interactive=False):
         missing = checked_missing_refs(info, guid, targets, held)
         cache_result(cache, slot, dict(key=key, found=found, with_if=with_if, extra=extra, using_skips=using_skips,
                                        unused=unused, ref_skips=ref_skips, held=held, missing=missing),
-                     key, f"{fingerprint(targets, profiles=True)} {version} {scope_digest}")
+                     start, input_snapshot(targets, profiles=True), details)
     if not apply:
-        issues = report_check(False, info, findings, held_usings, unused, missing, using_skips | ref_skips, held, cached)
+        issues = report_check(False, info, findings, held_usings, unused, missing, using_skips | ref_skips, held, cached, details)
         if not issues:
             sys.exit(0)
-        if findings and interactive:
-            print("Removing imports may free additional assembly references.")
+        if editable and interactive:
+            print("Removing imports may free references.")
         if not interactive or not confirm("Apply fixes?"):
             print("fix: kit-asm fix")
             sys.exit(1)
+        if CHECK_SUMMARY:
+            CHECK_SUMMARY.result = None
         checked_base = LAST_BASE
         if branch_changes(base)[0] != changed or LAST_BASE != checked_base:
             die("branch scope changed since check · nothing edited, rerun")
     if cached and (editable or extra or unused or missing):
         say("reusing check results")
         rebuild(targets)  # resolve the current ref-only DLL paths for final verification
-    if fingerprint(targets, profiles=True) != start:
-        die(f"{CHANGED} · nothing edited, rerun")
+    if message := changed_inputs(start, input_snapshot(targets, profiles=True), "nothing edited, rerun", details):
+        die(message)
     not_edited = apply_usings(editable, hint=False) if editable else []
     apply_remaining_usings(extra)
     edited = sorted((set(editable) - set(not_edited)) | {p for hits in extra.values() for p, _, _ in hits})
-    mark = fingerprint(targets, profiles=True) if edited else start
+    mark = input_snapshot(targets, profiles=True) if edited else start
     if not refs_ready:
         unused, ref_skips, held = scan(info, guid, compiled, True) if compiled else ({}, {}, {})
         missing = checked_missing_refs(info, guid, targets, held)
@@ -2117,16 +2332,23 @@ def check(apply, base=None, interactive=False):
             unused, ref_skips, held = ({k: v for k, v in previous.items() if k not in affected} | current
                                        for previous, current in zip((unused, ref_skips, held), fresh))
             missing = checked_missing_refs(info, guid, targets, held)
-    report_check(True, info, findings, held_usings, unused, missing, using_skips | ref_skips, held, cached)
+    report_check(True, info, findings, held_usings, unused, missing, using_skips | ref_skips, held, cached, details)
     removals = {name: unused.get(name, []) + missing.get(name, []) for name in set(unused) | set(missing)}
-    if removals and fingerprint(targets, profiles=True) != mark:
-        die(f"{CHANGED} · no reference removed, {plural(restore_edits(), 'file')} put back, rerun")
+    if removals:
+        current = input_snapshot(targets, profiles=True)
+        if current != mark:
+            outcome = f"no reference removed, {plural(restore_edits(), 'file')} put back, rerun"
+            die(changed_inputs(mark, current, outcome, details))
     not_edited += apply_removals(info, guid, removals) if removals else []
     edited += [info[name]["path"] for name in removals if info[name]["path"] not in not_edited]
     unverified = bool(edited) and not verify_edits(edited)  # before not_edited: an or would skip it, edits unchecked
     JSON_RESULT.update(edited=[] if unverified else edited, not_edited=not_edited, verified=(not unverified) if edited else None)
     if not unverified:
-        say(f"Fix result · {plural(len(edited), 'file')} changed and verified" if edited else "Fix result · no files changed")
+        result = f"{plural(len(edited), 'file')} changed and verified" if edited else "no files changed"
+        if CHECK_SUMMARY:
+            CHECK_SUMMARY.result = f"{'!' if not_edited else '✓'} {result}"
+        else:
+            say(f"Fix result · {result}")
     sys.exit(1 if not_edited or unverified else 0)
 
 
@@ -2147,19 +2369,18 @@ def compile_branch(base=None):
     users = [name for name in dependents(targets) if scripts(info[name]["dir"])]
     if not users:
         JSON_RESULT.update(base=LAST_BASE, status="empty", assemblies=[], compiled=[], failed=[], no_response=[], errors=[])
-        say(f"✓ compile · {base_note} · the branch touches no assembly with scripts · {fmt(time.time() - T0)}")
+        say(f"✓ compile · {base_note} · no affected scripts · {fmt(time.time() - T0)}")
         return
-    say(f"kit-asm compile · {base_note} · {assemblies(len(targets))}, {len(users)} with what references them"
-        f" · csc {unity_version()} · {JOBS} threads" + template_note())
+    say(f"{base_note} · {len(targets)} touched · {len(users)} to compile" + template_note())
     rebuild(users)
     with cf.ThreadPoolExecutor(JOBS) as pool:
-        results = run_all(pool, compile_run, users, "compile", lambda result: result[0] is False, "failed")
+        results = run_all(pool, compile_run, users, "compile", lambda result: result[0] is False, "failed", hit_marker="✗")
     failed = [name for name, (ok, _) in zip(users, results) if ok is False]
     new = [name for name, (ok, _) in zip(users, results) if ok is None]
     errors = located_errors(stdout for _, stdout in results)
     say(f"{'✗' if failed else '!' if new else '✓'} compile · {len(users) - len(failed) - len(new)} of {len(users)} compile"
         + (f" · {len(failed)} do not: {', '.join(map(short, failed))}" if failed else "")
-        + (f" · {len(new)} new, no rsp, left to Unity: {', '.join(map(short, new))}" if new else "") + f" · {fmt(time.time() - T0)}")
+        + (f" · {len(new)} need Unity (no rsp): {', '.join(map(short, new))}" if new else "") + f" · {fmt(time.time() - T0)}")
     for error in errors[:40]:
         print(error)
     if len(errors) > 40:
@@ -2175,7 +2396,7 @@ def help_text(color):
 
 def main(argv):
     allowed = {"refs": {"--apply"}, "usings": {"--apply", "--list"}, "engine": set(), "core": set(), "reset": set(),
-               "check": set(), "fix": set(), "compile": set(), "normalize-refs": {"--apply", "--json"}}
+               "check": {"--details"}, "fix": {"--details"}, "compile": set(), "normalize-refs": {"--apply", "--json"}}
     for flags in allowed.values():
         flags.add("--json")
     command, rest = (argv[0] if argv else ""), argv[1:]
@@ -2232,7 +2453,7 @@ def main(argv):
 
 
 def run(command, flags, names, only, base):
-    interactive = not ({"--json", "--list", "--apply"} & flags) and sys.stdin.isatty() and sys.stdout.isatty() and not os.getenv("CI")
+    interactive = not EVENTS and not ({"--json", "--list", "--apply"} & flags) and sys.stdin.isatty() and sys.stdout.isatty() and not os.getenv("CI")
     if command == "refs":
         refs("--apply" in flags, names, sorted(set(filter(None, only))), interactive)
     elif command == "usings":
@@ -2242,7 +2463,7 @@ def run(command, flags, names, only, base):
     elif command == "engine":
         engine(names, sorted(set(filter(None, only))))
     elif command in ("check", "fix"):
-        check(command == "fix", base, interactive)
+        check(command == "fix", base, interactive, "--details" in flags)
     elif command == "compile":
         compile_branch(base)
     elif command == "normalize-refs":
@@ -2257,24 +2478,66 @@ def run(command, flags, names, only, base):
         JSON_RESULT.update(path=CACHE, removed=existed)
 
 
-if __name__ == "__main__":
-    argv = sys.argv[1:]
-    if "--json" in argv:
-        JSON_RESULT.clear()
-        code, error = 0, None
+def cli(argv):
+    global LIVE, EVENTS, CHECK_SUMMARY
+    jsonl = "--progress=jsonl" in argv
+    argv = [arg for arg in argv if arg != "--progress=jsonl"]
+    as_json = "--json" in argv
+    live = (argv and argv[0] not in ("reset", "help") and not kit_help.requested(argv)
+            and not (as_json or jsonl or "--list" in argv) and supports_live_output(sys.stdout))
+    CHECK_SUMMARY = CheckSummary() if argv[:1] == ["check"] and not kit_help.requested(argv) else None
+    code, error = 0, None
+    with contextlib.ExitStack() as stack:
+        output = sys.stdout
+        if jsonl:
+            if as_json:
+                output = stack.enter_context(os.fdopen(os.dup(1), "w", encoding="utf-8"))
+            EVENTS = JsonProgress(as_json)
+        elif live:
+            LIVE = LiveProgress(sys.stdout)
+            stack.enter_context(contextlib.redirect_stdout(LIVE))
+        if as_json:
+            stack.enter_context(contextlib.redirect_stdout(sys.stderr))
+        if LIVE or EVENTS:
+            stage("kit-asm " + (argv[0] if argv else ""))
+            stop = threading.Event()
+            thread = threading.Thread(target=animate, args=(stop,), daemon=True)
+            thread.start()
         try:
-            with contextlib.redirect_stdout(sys.stderr):
-                main(argv)
-        except SystemExit as stop:
-            if isinstance(stop.code, int):
-                code = stop.code
-            elif stop.code is not None:
-                code, error = 1, str(stop.code)
+            main(argv)
+        except SystemExit as exc:
+            if isinstance(exc.code, int):
+                code = exc.code
+            elif exc.code is not None:
+                code, error = 1, str(exc.code)
+        except KeyboardInterrupt:
+            code = 130
         except Exception as exc:
-            code, error = 1, str(exc)
-        result = {"schema_version": 1, "tool": "kit-asm", "action": argv[0] if argv else "", "exit_code": code, **JSON_RESULT}
-        if error:
-            result["error"] = error
-        print(json.dumps(result, ensure_ascii=True))
-        sys.exit(code)
-    main(argv)
+            code = 1
+            if not (as_json or jsonl):
+                raise
+            error = str(exc)
+        finally:
+            if LIVE or EVENTS:
+                stop.set()
+                thread.join()
+            if LIVE:
+                LIVE.write("")
+                LIVE.flush()
+        if as_json:
+            result = {"schema_version": 1, "tool": "kit-asm", "action": argv[0] if argv else "", "exit_code": code, **JSON_RESULT}
+            if error:
+                result["error"] = error
+            print(json.dumps(result, ensure_ascii=True), file=output, flush=True)
+        elif error:
+            stream = LiveProgress(sys.stderr) if live and supports_live_output(sys.stderr) else sys.stderr
+            print(error, file=stream)
+        if CHECK_SUMMARY:
+            CHECK_SUMMARY.show(code, error)
+        if EVENTS:
+            EVENTS.finish(code)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(cli(sys.argv[1:]))

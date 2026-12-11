@@ -54,7 +54,7 @@ with tempfile.TemporaryDirectory() as tmp:
     asm.sdk_roslyn = lambda: ('test', '', [])
     asm.unity_version = lambda: 'test'
     asm.template_note = lambda: ''
-    asm.fingerprint = lambda names, **kwargs: 'same'
+    asm.input_snapshot = lambda names, **kwargs: {}
     asm.read_cache = lambda: {}
     asm.rebuild = lambda names: None
     asm.scan_usings = lambda *args: ([('A', source, 1)], {})
@@ -140,7 +140,7 @@ asm.load = lambda: ({'A': {'dir': 'A'}}, {})
 asm.touched = lambda changed, info: (['A'], [])
 asm.dependents = lambda targets: targets
 asm.scripts = lambda directory: ['A.cs']
-asm.run_all = lambda *args: [(None, '')]
+asm.run_all = lambda *args, **kwargs: [(None, '')]
 asm.JSON_RESULT.clear()
 with contextlib.redirect_stdout(io.StringIO()):
     try:
@@ -155,3 +155,23 @@ for args in (['refs', '--json', '--only=--json'], ['fix', '--json', '--base=--js
         pass
     else:
         raise AssertionError('invalid option value accepted')
+
+with tempfile.TemporaryDirectory() as tmp:
+    for args in (["core"], ["compile"], ["check"], ["reset", "--bad"]):
+        def invoke(*flags):
+            return subprocess.run([os.sys.executable, script, *args, *flags], cwd=tmp,
+                                  capture_output=True, encoding="utf-8", timeout=10)
+
+        plain = invoke("--json")
+        streamed = invoke("--json", "--progress=jsonl")
+        assert plain.returncode == streamed.returncode
+        assert json.loads(plain.stdout) == json.loads(streamed.stdout)
+        events = [json.loads(line) for line in streamed.stderr.splitlines()]
+        assert events[0]["event"] == "started" and events[-1]["event"] == "finished"
+        assert events[-1]["exit_code"] == streamed.returncode
+        assert any(e.get("phase") == f"kit-asm {args[0]}" for e in events)
+        assert "\x1b" not in streamed.stdout + streamed.stderr
+        if args == ["check"]:
+            logs = [e["message"] for e in events if e["event"] == "log"]
+            assert logs[-3:-1] == ["Check result", "✗ Check failed"] and logs[-1].startswith("Total · ")
+            assert json.loads(streamed.stdout)["error"]
