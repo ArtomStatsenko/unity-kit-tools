@@ -503,6 +503,13 @@ def phase(label, outcome, marker="✓"):
 
 
 def verdict(text):
+    if LIVE:
+        if TICKING:
+            TICKING[0].set()
+            TICKING[1].join()
+        for row in live_progress(RUN | {"net": NET}).splitlines():
+            if row.startswith(("✓ ", "✗ ", "! ")):
+                say(row)
     print(*result_lines("Test result", text, color=bool(LIVE)), sep="\n")
 
 
@@ -920,6 +927,8 @@ def unity_side_by_side(tests, catalog, label, prefixes=None, assemblies=None, sl
                     else:
                         code, results = unity_run(args, name)
             except Exception as error:  # noqa: BLE001 — a thread's exception is lost: a slot that broke must not pass for clean
+                if LIVE:
+                    note_unity(name, None, ("✗", "Run interrupted"))
                 say(f"  unity {name} · broke off" + (f": {error!r}" if SHOW_DETAILS else ""))
                 code, results = 3, {}
             with lock:
@@ -1316,13 +1325,15 @@ RUN = {}  # this run, as Library/kit-test/run.json has it for kit-test status: m
 RUN_LOCK = threading.Lock()
 
 
-def note_unity(label, record):
-    """A Unity run of this run starts (record: started, expect, what) or ends (None), in run.json for kit-test status."""
+def note_unity(label, record, result=None):
+    """Record an active Unity run for status and keep its final result for the terminal."""
     if not RUN:
         return
     with RUN_LOCK:
         if record is None:
-            RUN["unity"].pop(label, None)
+            previous = RUN["unity"].pop(label, None)
+            if LIVE and result and previous:
+                RUN.setdefault("unity_done", {})[label] = previous | {"result": result}
         else:
             RUN["unity"][label] = record
         write_run()
@@ -1338,17 +1349,50 @@ def write_run():
 
 
 def progress(run, now=None, *, show_time=True):
-    """The run's progress as one line, free: .NET batches done of all, each Unity run's time against what the catalog
-    expects (no count from Unity itself: that needs -automated, ~15% of a run)."""
-    now = now or time.time()
+    """Summarize work on one line for periodic logs and status."""
     parts = [f".NET {run['net']['done']}/{run['net']['total']}"] if run.get("net", {}).get("total") else []
-    for label, unity in sorted(run.get("unity", {}).items()):
-        if not show_time:
-            parts.append(f"Unity {label}")
-            continue
-        took, expect = now - unity["started"], unity.get("expect") or 0
-        parts.append(f"unity {label} {fmt(took)}" + ("" if not expect else f" of ~{fmt(expect)}" if took <= expect else f", over ~{fmt(expect)}"))
+    unity_runs = run.get("unity", {})
+    if show_time:
+        now = now or time.time()
+        for label, unity in sorted(unity_runs.items()):
+            took, expect = now - unity["started"], unity.get("expect") or 0
+            parts.append(f"unity {label} {fmt(took)}" + ("" if not expect else f" of ~{fmt(expect)}" if took <= expect else f", over ~{fmt(expect)}"))
+    else:
+        if parts:
+            parts[0] += " test assemblies done"
+        if unity_runs:
+            parts.append(f"Unity {plural(len(unity_runs), 'active run')}")
     return " · ".join(parts) or "starting"
+
+
+def live_progress(run):
+    net = run.get("net", {})
+    rows = []
+    if net.get("total"):
+        done, total = net["done"], net["total"]
+        row = f"{'.NET':<14} {done}/{total} asm done"
+        if done == total:
+            row = "✓ " + row
+        elif run.get("net_finished"):
+            row = f"! {row} · {total - done} blocked"
+        if result := run.get("net_result"):
+            marker, summary = result
+            row = f"{marker} {'.NET':<14} {summary}"
+        rows.append(row)
+    unity_rows = run.get("unity_done", {}) | run.get("unity", {})
+    for label, unity in sorted(unity_rows.items()):
+        wave, _, slot = label.partition(".")
+        group = re.sub(r"[a-z]+$", "", slot)
+        name = {"2": "Unity follow-up", "3": "Unity retry"}.get(wave, "Unity group")
+        name += " " + (group or "1")
+        if slot != group:
+            name += f" part {ord(slot[-1]) - ord('a') + 1}"
+        marker, summary = unity.get("result") or ("", unity.get("what") or "In progress")
+        if unity.get("sync"):
+            summary += f" · {unity['sync']}"
+        row = f"{name:<14} {summary}"
+        rows.append(f"{marker} {row}" if marker else row)
+    return "\n".join(rows) or "Starting test run"
 
 
 TICKING = []  # the ticker thread and its stop, while a run of main() is on
@@ -1391,7 +1435,7 @@ def ticker(stop):
             stop_run('killed', 'killed (kit-test kill)', 143)
         with RUN_LOCK:
             write_run()
-            status = progress(RUN, show_time=False)
+            status = live_progress(RUN) if LIVE else progress(RUN, show_time=False)
             board_status = progress(RUN) if BOARD else None
             if EVENTS:
                 EVENTS.emit("progress", phase="running", net=dict(NET), unity=sorted(RUN.get("unity", {})))
@@ -1413,10 +1457,21 @@ def unity_run(args, label, selection=None):
     os.makedirs(run_dir)
     results = f"{run_dir}/results-EditMode.xml"
     started = time.time()
-    what = "everything" if args == ["--all"] else f"{plural(sum(1 for _ in open(args[1], encoding='utf-8')), 'test')} by name" if args[0] == "--names" \
-        else f"{args[1].count(',') + 1} assemblies whole" if args[0] == "-a" else "fixtures by regex"
-    if args[0] == "-a" and args[1].startswith("!"):
-        what = f"all other assemblies ({args[1].count(',') + 1} assigned elsewhere)"
+    if args == ["--all"]:
+        what = "All EditMode tests"
+    elif args[0] == "--names":
+        with open(args[1], encoding="utf-8") as names:
+            what = f"{plural(sum(1 for _ in names), 'test')} by name"
+    elif args[0] == "-a":
+        count = args[1].count(",") + 1
+        if args[1].startswith("!"):
+            what = f"All other asm ({count} assigned elsewhere)"
+        else:
+            what = f"{count} asm"
+            if selection is not None:
+                what = "Selected tests in " + what
+    else:
+        what = "Fixtures matched by pattern"
     note_unity(label, dict(started=int(started), expect=round(expect), what=what))
     # errors="replace": a byte of Unity's log that is no UTF-8 must not end the read and leave the run going
     excluded = EXCLUDED if selection is not None else unity_exclusions(args, label)
@@ -1439,7 +1494,12 @@ def unity_run(args, label, selection=None):
                 phases.update(phases_of(line))
                 synced = re.match(r"^sync\s+✓ (\d+ files?) ·", line)
                 if synced:
-                    phase(f"Sync mirror {label}", synced[1] + " copied")
+                    copied = synced[1] + " copied"
+                    if LIVE and RUN:
+                        with RUN_LOCK:
+                            RUN["unity"][label]["sync"] = copied
+                    else:
+                        phase(f"Sync mirror {label}", copied)
     except BaseException:  # Windows termination bypasses Python cleanup: request a cooperative stop first.
         stop_identity = None
         with contextlib.suppress(OSError):
@@ -1467,7 +1527,6 @@ def unity_run(args, label, selection=None):
     code = 0 if code == 4 else code  # a filter of ours that matched nothing: what it was sent for is told lost or gone below
     UNITY_SPAN.append((started, time.time()))
     UNITY_RUNS.append(dict(run=label, sec=round(time.time() - started, 3)) | phases)
-    note_unity(label, None)
     found = {}
     if os.path.exists(results) and os.path.getmtime(results) >= started:
         try:
@@ -1487,11 +1546,14 @@ def unity_run(args, label, selection=None):
     for outcome, _, _, _, copies in found.values():
         counts[outcome] += copies
     outcome = " · ".join(f"{n} {state.lower()}" for state, n in sorted(counts.items())) or "0 results"
-    if code:
-        outcome += f" · exit {code}"
-        if SHOW_DETAILS:
+    exit_note = f" · exit {code}" if code else ""
+    marker = "✗" if code else "✓"
+    note_unity(label, None, (marker, outcome if code == 2 else outcome + exit_note))
+    if not LIVE or SHOW_DETAILS:
+        outcome += exit_note
+        if code and SHOW_DETAILS:
             outcome += f" · {run_dir}/kit-unity.log"
-    phase(f"Unity {label}", outcome, "✗" if code else "✓")
+        phase(f"Unity {label}", outcome, marker)
     return code, found
 
 
@@ -2773,6 +2835,8 @@ def graph_run(argv, json_to=None):
     host_dll = host(tests[0]) if tests else None
     net_started = time.time()
     results, failed, took = run_graph(nodes, deps, batches, order, host_dll, pattern, passes)
+    with RUN_LOCK:
+        RUN["net_finished"] = True
     PHASES["net_sec"] = round(time.time() - net_started, 3)
     if nodes:
         ready = len(nodes.intersection(took) - failed.keys())
@@ -2799,10 +2863,15 @@ def graph_run(argv, json_to=None):
         routed = len(required_native.intersection(listed) | {test for test, state_ in net.items() if state_ == "UnityRequired"})
         passed = sum(net.get(test) == "Passed" for test in listed)
         skipped = sum(net.get(test) == "Skipped" for test in listed)
-        phase("Run .NET tests", f"{len(results)}/{len(tests)} batches · {passed}/{len(listed) - routed} passed"
-              + (f" · {routed} routed to Unity" if routed else "")
-              + (f" · {skipped} skipped" if skipped else ""),
-              "!" if len(results) < len(tests) or unknown_of(results) else "✓")
+        destination = "to Unity" if LIVE else "routed to Unity"
+        result = f"{passed}/{len(listed) - routed} passed" + (f" · {routed} {destination}" if routed else "") \
+            + (f" · {skipped} skipped" if skipped else "")
+        marker = "!" if len(results) < len(tests) or unknown_of(results) else "✓"
+        if LIVE:
+            with RUN_LOCK:
+                RUN["net_result"] = (marker, f"{len(results)}/{len(tests)} asm done · {result}")
+        else:
+            phase("Run .NET tests", f"{len(results)}/{len(tests)} batches · {result}", marker)
     if net_only:
         learn(state, {name: runs for name, runs in results.items() if name not in filtered}, src, [], bool(pattern), lists=False)
         save("state.json", state, START["state"], 2)

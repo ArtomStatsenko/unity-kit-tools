@@ -82,39 +82,68 @@ class JsonProgress:
 
 
 class LiveProgress:
-    """Erase the transient status before regular output, including the final verdict."""
+    """Animate unmarked rows and erase the status before regular output."""
     def __init__(self, stream):
         self.stream = stream
-        self.visible = False
+        self.visible = []
         self.line_start = True
         self.lock = threading.Lock()
 
+    def _erase(self):
+        if not self.visible:
+            return ""
+        erase = "\r\033[K" + "\033[A\r\033[K" * (len(self.visible) - 1)
+        self.visible = []
+        return erase
+
+    def _redraw(self, lines):
+        if len(lines) != len(self.visible):
+            return self._erase() + "\r\033[K" + "\r\n".join(lines)
+        bottom = cursor = len(lines) - 1
+        updates = []
+        for index, (shown, current) in enumerate(zip(self.visible, lines)):
+            if shown == current:
+                continue
+            if index != cursor:
+                direction = "A" if index < cursor else "B"
+                updates.append(f"\033[{abs(index - cursor)}{direction}")
+            updates.append("\r\033[K" + current)
+            cursor = index
+        if cursor != bottom:
+            updates.append(f"\033[{bottom - cursor}B")
+        return "".join(updates)
+
     def write(self, text):
         with self.lock:
-            if self.visible:
-                self.stream.write("\r\033[K")
-                self.visible = False
             size = len(text)
             if text:
                 if self.line_start and text[0] in STATUS_COLORS:
                     text = styled(text[0], STATUS_COLORS[text[0]]) + text[1:]
                 self.line_start = text.endswith("\n")
-            self.stream.write(text)
+            self.stream.write(self._erase() + text)
             return size
 
     def update(self, status, seconds, *, show_time=True):
         frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
         frame = frames[int(seconds * 10) % len(frames)]
-        label = f" {status}"
         if show_time:
-            label += f" · {int(seconds)}s"
+            status += f" · {int(seconds)}s"
         with self.lock:
             if not self.line_start:
                 return
-            width = shutil.get_terminal_size().columns
-            self.stream.write("\r\033[K" + styled(frame, "36") + label[:max(0, width - 2)])
-            self.stream.flush()
-            self.visible = True
+            width, height = shutil.get_terminal_size()
+            rows = (status.splitlines() or [""])[:max(1, height)]
+            lines = []
+            for row in rows:
+                marker, _, label = row.partition(" ")
+                if marker not in STATUS_COLORS:
+                    marker, label = frame, row
+                lines.append(styled(marker, STATUS_COLORS.get(marker, "36")) + f" {label}"[:max(0, width - 2)])
+            redraw = self._redraw(lines)
+            if redraw:
+                self.stream.write(redraw)
+                self.stream.flush()
+            self.visible = lines
 
     def __getattr__(self, name):
         return getattr(self.stream, name)

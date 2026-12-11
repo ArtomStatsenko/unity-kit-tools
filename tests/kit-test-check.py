@@ -1193,6 +1193,17 @@ code, _, _, out = run_main(["--all"], {"Old": None}, ["Old"],
                            unity=fake_unity(xml, output=b'log \xff\xfe line\n'))
 expect("unity_run: a log line that is no UTF-8 is read on, the results taken", (code, "1 passed in Unity" in out), (0, True))
 
+with (
+    patch.multiple(graph, LIVE=True, NET={"done": 1, "total": 1}, RUN={}, say=print),
+    patch.object(graph, "start_ticker"),
+):
+    sync = "sync   ✓ 1 file · 0s\n".encode()
+    code, _, _, out = run_main(["--all"], {"Old": None}, ["Old"], unity=fake_unity(xml, output=sync))
+expect("interactive results keep sync and verdict on the Unity row",
+       (code, out.count("✓ Unity group 1  1 passed · 1 file copied"), "Sync mirror" in out), (0, 1, False))
+expect("interactive results keep the .NET counts on the .NET row",
+       (out.count("✓ .NET           1/1 asm done · 1/1 passed"), "Run .NET tests" in out), (1, False))
+
 # A fixture whose OneTimeTearDown threw after its test passed: UTF ends 0, no failed test-case — the run is red all the same,
 # and so is the next from the cache.
 xml = ('<test-run><test-suite type="Assembly" name="Old.dll"><test-suite type="TestFixture" fullname="N.OldTests" result="Failed" site="TearDown">'
@@ -1858,7 +1869,23 @@ expect("expected: names (half of N.A), a regex, whole assemblies, nothing known"
 # progress: .NET batches done of all, each Unity run's time against its estimate — over it said so; nothing yet is "starting".
 run = {"net": {"done": 3, "total": 8}, "unity": {"1.1": {"started": 0, "expect": 100}, "1.2": {"started": 0, "expect": 30}, "2.1": {"started": 0}}}
 expect("progress: one line for status and the board", graph.progress(run, now=40), ".NET 3/8 · unity 1.1 40s of ~1m40s · unity 1.2 40s, over ~30s · unity 2.1 40s")
-expect("live progress keeps time for the footer", graph.progress(run, now=40, show_time=False), ".NET 3/8 · Unity 1.1 · Unity 1.2 · Unity 2.1")
+expect("periodic progress shows completed .NET assemblies and active Unity runs",
+       graph.progress(run, now=40, show_time=False), ".NET 3/8 test assemblies done · Unity 3 active runs")
+expect("periodic progress counts a single Unity run with a group suffix",
+       graph.progress({"unity": {"1.2a": {"started": 0}}}, show_time=False), "Unity 1 active run")
+active = {"net": {"done": 90, "total": 91}, "unity": {"1.1": {"what": "2 asm"},
+          "1.2a": {"what": "48 tests by name"}, "1.3": {"what": "Fixtures matched by pattern"}}}
+expect("terminal progress shows a row for .NET and each active Unity group", graph.live_progress(active).splitlines(),
+       [".NET           90/91 asm done", "Unity group 1  2 asm",
+        "Unity group 2 part 1 48 tests by name", "Unity group 3  Fixtures matched by pattern"])
+expect("terminal progress labels an ungrouped Unity run", graph.live_progress({"unity": {"1": {"what": "All EditMode tests"}}}),
+       "Unity group 1  All EditMode tests")
+complete = active | {"net": {"done": 91, "total": 91}}
+expect("terminal progress marks .NET done while Unity is active", graph.live_progress(complete).splitlines()[:2],
+       ["✓ .NET           91/91 asm done", "Unity group 1  2 asm"])
+expect("terminal progress stops animating when .NET finishes with blocked assemblies",
+       graph.live_progress(active | {"net_finished": True}).splitlines()[0],
+       "! .NET           90/91 asm done · 1 blocked")
 expect("progress: nothing yet", graph.progress({}), "starting")
 
 # details for the board, as kit-unity writes them: a failed test's class and method with the first line of its message,
