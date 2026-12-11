@@ -13,9 +13,9 @@ ACTIONS = (
     ("Preview test plan", "See which tests would run", "kit-test", "--plan"),
     ("Rerun failures", "Repeat the last failed tests", "kit-test", "--failed"),
     ("View failures", "Read messages and stack traces", "kit-test", "--report"),
-    ("Check assemblies", "Inspect references and usings", "kit-asm", "check"),
+    ("Check asm", "Inspect references and usings", "kit-asm", "check"),
     ("Run status", "Inspect the current test run", "kit-test", "status"),
-    ("Run affected tests", "Test changed assemblies and their direct dependents", "kit-test", "affected"),
+    ("Run affected tests", "Test changed asm and their direct dependents", "kit-test", "affected"),
     ("Sync C# projects", "Update .csproj compile lists", "kit-csproj"),
 )
 

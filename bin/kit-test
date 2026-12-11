@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Every EditMode test, each once, where it runs fastest: plain .NET 8 with Unity's own DLLs, or Unity.
 
-  kit-test                    the branch's tests: test assemblies that reference what it changed (an asset
+  kit-test                    the branch's tests: test asm that reference what it changed (an asset
                               it changed: those whose code reads files or assets too)
-  kit-test affected           tests in changed assemblies and their direct dependents
+  kit-test affected           tests in changed asm and their direct dependents
   kit-test affected --transitive
-                              also test assemblies that depend on changed assemblies indirectly
+                              also test asm that depend on changed asm indirectly
   kit-test --all              every EditMode test, like kit-unity --all (Integration left out the same way)
   kit-test [name …] [-n NS …] tests whose full name matches a regex, or in a namespace and the nested ones;
                               like kit-unity, they OR
@@ -16,16 +16,16 @@
   kit-test status | kill      this checkout's run in progress / stop it, as --timeout does (exit 143 for the run)
 
   .kit-test-ignore            project-root file: full test, fixture or namespace names, one per line; # comments
-                              only assemblies with exclusions use Unity (or --net) and bypass verdicts and learning
+                              only asm with exclusions use Unity (or --net) and bypass verdicts and learning
 
   --base REF                  comparison base (or KIT_BASE, then branch.<name>.kitBase)
-  --code-only                 only changed assemblies and their dependent test assemblies
+  --code-only                 only changed asm and their dependent test asm
   --net                       .NET only: no Unity, the rest is written for kit-unity --names
                               (no result cache; [UnityTest] cases go straight to the Unity tail)
-  --unity                     Unity only: what the cache does not answer runs there, whole test assemblies side
+  --unity                     Unity only: what the cache does not answer runs there, whole test asm side
                               by side, no .NET — a plain headless run with the cache; no names, no --failed, no --net
-  --no-cache                  run every test assembly, and say which the cache would have skipped and how they did
-  --details                   show per-assembly diagnostics, log paths and failed test names
+  --no-cache                  run every test asm, and say which the cache would have skipped and how they did
+  --details                   show per-asm diagnostics, log paths and failed test names
   --progress=jsonl            stream run events to stderr; combine with --json for a final JSON result
   --timeout SEC               stop it all after SEC seconds — Unity, its mirror let go — and exit 5
 
@@ -49,12 +49,12 @@ Names are case-sensitive: a method excludes all its cases, a fixture/namespace i
 runner name for one case; Unity and .NET can format arguments differently. Blank lines and whole-line #
 comments are allowed; regex/glob patterns, semicolons and control characters are not. Remove an entry to
 restore it. A missing or comment-only file keeps normal routing.
-The list applies after selection, including --all, --failed, --unity and --net. Assemblies containing excluded tests run in Unity unless --net is explicit.
-Only these assemblies bypass result verdicts and routing learning.
+The list applies after selection, including --all, --failed, --unity and --net. Asm containing excluded tests run in Unity unless --net is explicit.
+Only these asm bypass result verdicts and routing learning.
 Build/import caches remain available. --plan runs nothing; if nothing remains in an actual run, exit 4.
 Direct kit-unity invocations do not read this file. --report shows the recorded run without re-filtering it.
 
-Other selected assemblies retain their usual routing, learning and cached results.
+Other selected asm retain their usual routing, learning and cached results.
 
 [UnityTest] fixtures stay in Unity. The .NET host never starts a [UnityTest].
 
@@ -66,35 +66,35 @@ A fixture goes to .NET once .NET has run it as Unity does — the same methods, 
 name is written differently, so names are not compared) — and passed it twice in a row on clean runs where Unity
 failed none of it. A crash of the .NET process with a test in flight — or a hang: no result for GT_HANG s —
 holds that test's fixture in Unity (the host lists it, does not run it), one with none in flight or in more than
-3 fixtures the whole assembly — until its code or the host changes. The rest runs in Unity by exact name.
+3 fixtures the whole asm — until its code or the host changes. The rest runs in Unity by exact name.
 With no catalog yet, Unity runs everything and .NET runs twice to learn.
-The Unity run starts at once, through kit-unity, while the .NET graph runs beside it: each assembly one csc
+The Unity run starts at once, through kit-unity, while the .NET graph runs beside it: each asm one csc
 call — skipped when nothing it reads changed since this checkout's last run: its sources, references, analyzers
-and flags by content, and the compiler — each test assembly one NUnit batch in its own process, the longest path
+and flags by content, and the compiler — each test asm one NUnit batch in its own process, the longest path
 first. A test meant for .NET that does not pass there now goes to a second, short Unity run: a .NET failure is
 never the verdict, Unity's is. One that fails in Unity too is not run a third time; a failure only Unity saw is
 retried once, and told flaky when it passes.
-The .NET side runs every test of its assemblies, so the state learns what moved.
+The .NET side runs every test of its asm, so the state learns what moved.
 The editor's own DLLs run there stubbed: an engine call throws when made, not in the JIT of each method that
 holds one. Before the tests, the host runs the [InitializeOnLoad…] hooks of the project's test-side
-assemblies, as the editor does when it loads: not production ones, nor Unity's.
-A test assembly only Unity can list runs whole in Unity: one the template has not compiled (new on the branch,
+asm, as the editor does when it loads: not production ones, nor Unity's.
+A test asm only Unity can list runs whole in Unity: one the template has not compiled (new on the branch,
 or over a new library), or with a fixture whose cases .NET cannot build (a TestCaseSource that needs the engine).
 A fixture Unity must pick by a prefix regex (cases that share a name, fewer cases on .NET, new) is weighed against
-its assembly whole: a regex costs Unity ~15 s and more with its length, a whole assembly only its tests — so the
-assembly often goes whole, and none of it then runs on .NET. Under a typed name it goes whole only when the name
+its asm whole: a regex costs Unity ~15 s and more with its length, a whole asm only its tests — so the
+asm often goes whole, and none of it then runs on .NET. Under a typed name it goes whole only when the name
 covers all of it. A whole or prefix run and a run by names take two editors, side by side. At the end every fixture
 the run owes — .NET's listing, those declared, the catalog's for the scope — has a result, is told lost, or
 is gone (neither Unity's full run nor .NET's full listing has it), and every name typed picked a test; else
 the run is red. A fixture's own failure (its OneTimeTearDown) fails its tests; kit-unity also rejects
 a failed suite recorded in the XML, even when Unity itself exits 0.
 
-What a run covers: the test assemblies of the project's own asmdefs (kit-asm's: under Assets/ and embedded Packages/).
+What a run covers: the test asm of the project's own asmdefs (kit-asm's: under Assets/ and embedded Packages/).
 The full scope uses the Unity catalog for tests outside the project's asmdefs and also discovers compiled
 editor test asmdefs in registry packages. The branch scope follows changed code and assets in the project.
 
-A test assembly that passed whole with the same inputs before is not run: its key is the content of the
-files its tests can reach — every file in the folders of its assembly chain (.cs, .asmdef, csc.rsp),
+A test asm that passed whole with the same inputs before is not run: its key is the content of the
+files its tests can reach — every file in the folders of its asm chain (.cs, .asmdef, csc.rsp),
 the compile flags, the DLLs it references inside the project, Packages/, ProjectSettings/ and these
 tools; and, when its chain names files or assets (AssetDatabase, Resources.Load, File., Directory.,
 Application.dataPath …), every other file of the repo too. Each run reruns 2–3 cached ones anyway
@@ -623,9 +623,9 @@ def unbuilt(tests, info, pattern=None, net_only=False):
             continue
         found = {fixture: names for fixture, (_, names) in fixtures(prune.scripts(info[name]["dir"])).items()}
         if net_only:
-            blind[name] = ["new test assembly, no rsp in the template: .NET cannot build it — run kit-test without --net"]
+            blind[name] = ["new test asm, no rsp in the template: .NET cannot build it — run kit-test without --net"]
         elif not found:
-            blind[name] = ["new test assembly, no rsp in the template and no fixture found in its sources: run kit-unity on it"]
+            blind[name] = ["new test asm, no rsp in the template and no fixture found in its sources: run kit-unity on it"]
         else:
             picked = {fixture: names for fixture, names in found.items() if not pattern or any(re.search(pattern, test) for test in names)}
             prefixes |= picked or found  # a pattern that picked the assembly by its source text only: all of it
@@ -1364,7 +1364,7 @@ def progress(run, now=None, *, show_time=True):
             parts.append(f"unity {label} {fmt(took)}" + ("" if not expect else f" of ~{fmt(expect)}" if took <= expect else f", over ~{fmt(expect)}"))
     else:
         if parts:
-            parts[0] += " test assemblies done"
+            parts[0] += " asm done"
         if unity_runs:
             parts.append(f"Unity {plural(len(unity_runs), 'active run')}")
     return " · ".join(parts) or "starting"
@@ -1862,7 +1862,7 @@ def scope(argv, info, catalog=None, rerun=None):
         pattern = "|".join(f"^{re.escape(name)}$" if kind == "test" else f"^{re.escape(name)}[.(]" for kind, name in rerun)
         bare = [f"^{re.escape(without_instance(name))}$" for kind, name in rerun if kind == "test" and without_instance(name) != name]
         tests = picked_by(re.compile(pattern), edit_mode_tests(info), info, catalog or {}, re.compile("|".join([pattern] + bare)))
-        return tests, pattern, f"{len(tests)} test assemblies with the last run's {len(rerun)} failures", False, net_only, []
+        return tests, pattern, f"{len(tests)} test asm with the last run's {len(rerun)} failures", False, net_only, []
     rest = [arg for arg in argv if arg not in ("--all", "--code-only", "--direct", "--net", "--no-cache", "--unity")]
     namespaces = []
     while rest:
@@ -1895,9 +1895,9 @@ def scope(argv, info, catalog=None, rerun=None):
         bare = [re.escape(without_instance(name)) for name in names if without_instance(name) != name]
         tests = picked_by(re.compile(pattern), tests, info, catalog or {}, re.compile("|".join([pattern] + bare)),
                           namespaces if len(namespaces) == len(names) else ())
-        return tests, pattern, f"{len(tests)} test assemblies with {', '.join(names)}", False, net_only, names
+        return tests, pattern, f"{len(tests)} test asm with {', '.join(names)}", False, net_only, names
     if everything:
-        return tests, None, f"every EditMode test assembly ({len(tests)})", True, net_only, []
+        return tests, None, f"every EditMode test asm ({len(tests)})", True, net_only, []
     changed, base_note = prune.branch_changes(base)
     if "--direct" in argv:
         users, _ = prune.touched(changed, info, include_direct_users=True)
@@ -1910,7 +1910,7 @@ def scope(argv, info, catalog=None, rerun=None):
     if assets:
         marked = loads_assets({each for name in tests for each in runtime(name)}, info)
         users |= {name for name in tests if runtime(name) & marked}
-    label = f"{base_note} · {len(touched)} assemblies changed"
+    label = f"{base_note} · {len(touched)} asm changed"
     if code_only:
         label += " · code only"
     elif assets:
@@ -2618,7 +2618,7 @@ def graph_run(argv, json_to=None):
     tests, pattern, label, everything, net_only, names = scope(argv, info, state["catalog"], rerun)
     unity_only_run = "--unity" in argv
     if unity_only_run and (pattern or net_only):
-        print("✗ --unity runs whole test assemblies, the branch's or --all: for names use kit-unity <name>, and --net is the other way")
+        print("✗ --unity runs whole test asm, the branch's or --all: for names use kit-unity <name>, and --net is the other way")
         return 4
     package_tests = package_edit_mode_tests(info) if everything else {}
     foreign = sorted({entry["asm"] for entry in state["catalog"].values() if entry["asm"] not in info}
@@ -2640,9 +2640,9 @@ def graph_run(argv, json_to=None):
     full_unity = everything and unity_only_run
     if not plan:
         say(label)
-        phase("Select tests", prune.plural(len(selected), "test assembly", "test assemblies"))
+        phase("Select tests", prune.assemblies(len(selected)))
     if not tests and not full_unity:
-        print(f"✗ no test assembly to run · {label}")
+        print(f"✗ no test asm to run · {label}")
         return 4
     # a test assembly new on this branch has no rsp in the template: .NET cannot build it, Unity runs it by prefix
     scoped = tests
@@ -2856,7 +2856,7 @@ def graph_run(argv, json_to=None):
     if nodes:
         ready = len(nodes.intersection(took) - failed.keys())
         blocked = len(nodes) - ready - len(failed)
-        phase("Prepare assemblies", f"{ready} asm ready" + (f" · {len(failed)} failed" if failed else "")
+        phase("Prepare asm", f"{ready} asm ready" + (f" · {len(failed)} failed" if failed else "")
               + (f" · {blocked} blocked" if blocked else ""), "✗" if failed or blocked else "✓")
     failed |= blind
     for node, sec in took.items():
@@ -3028,7 +3028,7 @@ def graph_run(argv, json_to=None):
         final[test] = ("Passed", "Unity")
     if changed:
         by_whole = sum(asm_of_2 in whole_2 for asm_of_2 in asm_2.values())
-        phase("New to Unity", plural(len(changed), "fixture") + (f" · {by_whole} by assembly · {len(changed) - by_whole} by prefix" if SHOW_DETAILS else ""))
+        phase("New to Unity", plural(len(changed), "fixture") + (f" · {by_whole} by asm · {len(changed) - by_whole} by prefix" if SHOW_DETAILS else ""))
         for fixture in sorted(changed)[:12] if SHOW_DETAILS else ():
             say(f"    {fixture.rsplit('.', 1)[-1]} — {reasons.get(fixture, '?')}")
         if SHOW_DETAILS and len(changed) > 12:
@@ -3082,12 +3082,12 @@ def graph_run(argv, json_to=None):
             verdicts.pop(keys[name], None)
         save("verdicts.json", verdicts, START["verdicts"], 1)
     if broke:
-        say(f"✗ cache · {len(broke)} test assemblies fail now with the same inputs they passed with — the key misses an input: "
+        say(f"✗ cache · {len(broke)} test asm fail now with the same inputs they passed with — the key misses an input: "
             + ", ".join(map(prune.short, broke)))
     elif checked:
         phase("Verify cache", f"{len(checked & set(fresh))} asm rechecked · 0 new failures")
     if healed:
-        say(f"cache · {len(healed)} test assemblies had a cached failure that did not repeat (flaky), dropped: " + ", ".join(map(prune.short, healed)))
+        say(f"cache · {len(healed)} test asm had a cached failure that did not repeat (flaky), dropped: " + ", ".join(map(prune.short, healed)))
     code = summary(final, lost, here(catalog), failed, first_codes + second_codes + retry_codes, cached, broke, flaky, cases, pattern,
                    unknown_of(results), unaccounted, unmatched_names(names, [*final, *lost, *from_cache(catalog)]), pending, sum(map(len, accepted.values())),
                    observed_copies={t: r[4] if len(r) > 4 else 1 for wave in (first, second)
@@ -3197,7 +3197,7 @@ def unity_whole(label, scope_, state, src, keys, verdicts, verdicts_before, cach
     checked = set(hits) if no_cache else canary
     broke = sorted(name for name in checked if name in fresh and set(fresh[name]) - set(verdicts_before[keys[name]].get("failed", [])))
     if broke:
-        say(f"✗ cache · {len(broke)} test assemblies fail now with the same inputs they passed with — the key misses an input: "
+        say(f"✗ cache · {len(broke)} test asm fail now with the same inputs they passed with — the key misses an input: "
             + ", ".join(map(prune.short, broke)))
     elif checked & set(fresh):
         phase("Verify cache", f"{len(checked & set(fresh))} asm rechecked · 0 new failures")
@@ -3449,7 +3449,7 @@ def summary(final, lost, catalog, failed, codes, cached={}, broke=(), flaky=(), 
                        "cached": from_cache, "failed": len(bad), "skipped": count("Skipped"),
                        "lost": len(lost), "flaky": len(flaky), "provisional": provisional}
     if (regex or observed_copies is not None) and not final and not lost and from_cache <= 0 and not failed and not crashed and not unaccounted and not pending and not broken:
-        selection = pattern or "Unity assembly selection"
+        selection = pattern or "Unity asm selection"
         print(f"✗ no test matched · {selection if len(selection) < 120 else selection[:117] + '…'}")
         return 4
     DETAILS[:] = [detail(test, "cached: failed with the same inputs before" if final[test][1] == "cache" else MESSAGES.get(test, ""))
@@ -3480,7 +3480,7 @@ def summary(final, lost, catalog, failed, codes, cached={}, broke=(), flaky=(), 
     red = bad or lost or failed or broke or crashed or unaccounted or pending or any(code not in (None, 0, 2) for code in codes)
     good = not red and not unmatched
     verdict(f"{'✓' if good else '✗'} {sum(copies.get(test, 1) for test in final) + len(lost) + from_cache} tests · {count('Passed', '.NET')} passed on .NET · "
-          f"{count('Passed', 'Unity')} passed in Unity" + (f" · {from_cache} cached ({len(cached)} assemblies)" if cached else "")
+          f"{count('Passed', 'Unity')} passed in Unity" + (f" · {from_cache} cached ({len(cached)} asm)" if cached else "")
           + f" · {len(bad)} failed · {count('Skipped')} skipped" + (f" · {len(flaky)} flaky" if flaky else "")
           + (f" · {len(lost)} lost" if lost else "") + (f" · {provisional} provisional .NET" if provisional else ""))
     return 0 if good else 2 if red else 4
@@ -3727,7 +3727,7 @@ def show_plan(label, cached, canary, where, slots, learning=False, json_to=None,
         return 0
     print(f"plan · {label}")
     if cached:
-        print(f"  cache · {len(cached)} test assemblies passed with the same inputs before"
+        print(f"  cache · {len(cached)} test asm passed with the same inputs before"
               + (f" · rerun to check: {', '.join(map(prune.short, sorted(canary)))}" if canary else ""))
     if learning:
         print("  Unity · everything, by --all: no catalog of Unity's names yet; .NET runs twice beside it to learn")
@@ -3753,14 +3753,14 @@ def show_plan(label, cached, canary, where, slots, learning=False, json_to=None,
                           f"{plural(len(group['fixtures']), 'fixture')} by regex" if mode == "prefix" else
                           f"{plural(len(group['tests']), 'test')} by name")
         print(f"  Unity run 1.{run['index']} · " + " then ".join(groups))
-    print(f"✓ plan · {len(cached)} test assemblies cached · {on_net} on .NET · "
+    print(f"✓ plan · {len(cached)} test asm cached · {on_net} on .NET · "
           + (f"{plural(len(runs), 'Unity run')}" if runs else "no Unity run")
           + (" · a .NET failure would go to a second Unity run" if on_net else "") + " · nothing ran")
     return 0
 
 
 def describe_pending(pending):
-    kinds = {"compile": "compile errors in", "unknown": "assemblies .NET could not list:", "broken": "broken Unity run:", "ambiguous": "ambiguous test name:"}
+    kinds = {"compile": "compile errors in", "unknown": "asm .NET could not list:", "broken": "broken Unity run:", "ambiguous": "ambiguous test name:"}
     return "; ".join(f"{kinds.get(kind, kind)} {', '.join(prune.short(name) if kind != 'broken' else name for k, name in pending if k == kind)}"
                      for kind in dict.fromkeys(kind for kind, _ in pending))
 

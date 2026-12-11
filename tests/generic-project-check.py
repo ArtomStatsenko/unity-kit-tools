@@ -52,7 +52,7 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
         csproj.main(['Runtime'])
         raise AssertionError('ambiguous suffix accepted')
     except SystemExit as stop:
-        assert 'ambiguous assembly Runtime: Acme.Runtime, Other.Runtime' in str(stop.code), stop
+        assert 'ambiguous asm Runtime: Acme.Runtime, Other.Runtime' in str(stop.code), stop
     with contextlib.redirect_stdout(io.StringIO()):
         assert csproj.main(['Acme.Runtime']) == 0
     Path('Packages/com.example.embedded/Tests/T.asmdef').write_text('{"name":"Acme.Runtime"}', encoding='utf-8')
@@ -60,6 +60,6 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
         csproj.owned_files(tmp)
         raise AssertionError('duplicate assembly name accepted')
     except SystemExit as stop:
-        assert 'duplicate assembly name' in str(stop.code), stop
+        assert 'duplicate asm name' in str(stop.code), stop
 
 print('✓ generic project discovery, suffix validation, asmref ownership and native csproj paths')

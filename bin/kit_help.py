@@ -34,7 +34,7 @@ ROOTS = {
 
 SELECT TESTS
   kit-test                 Tests affected by this branch
-  affected                 Only changed test assemblies and direct dependents
+  affected                 Only changed test asm and direct dependents
   affected --transitive    Include indirect dependents as well
   --all                    All known EditMode tests (Integration excluded)
   NAME …                   Test / fixture name regexes, ORed
@@ -47,7 +47,7 @@ CHOOSE EXECUTION
   --net                    .NET only; no Unity fallback
   --no-cache               Bypass saved test verdicts
   --json                   Structured result for a test run
-  --details                Show per-assembly diagnostics and grouped failed tests
+  --details                Show per-asm diagnostics and grouped failed tests
   --progress=jsonl         Stream live run events on stderr
 
 EXCLUDE TESTS
@@ -58,7 +58,7 @@ EXCLUDE TESTS
     Company.Tests.InventoryTests.KnownFailure
     Company.Tests.LegacyTests
   # starts a whole-line comment. Remove an entry to restore the test.
-  ! Only affected assemblies use Unity (or --net) and bypass verdicts and learning.
+  ! Only affected asm use Unity (or --net) and bypass verdicts and learning.
 
 PREVIEW & CONTROL
   --plan [--json]          Preview routing; run nothing
@@ -77,7 +77,7 @@ SELECT TESTS
   --all                    Whole platform (Integration excluded)
   NAME …                   Name regexes; commas separate names, not case arguments
   -n, --namespace NS       Namespace and children; ORed with names
-  -a, --assembly ASM       Whole assemblies; no names, -n, --names or --failed
+  -a, --assembly ASM       Whole asm; no names, -n, --names or --failed
   -c, --category CATEGORY  Category filter; ANDed with names
   --exact FULL_NAME        One literal test case; repeat for several cases
   --names FILE             Exact full test names, one per line
@@ -111,17 +111,17 @@ PROJECT & ENVIRONMENT
 EXIT CODES
   0 passed      1 usage / busy / unsafe mirror      2 failures
   3 no run / unreadable results    4 no match    5 timeout    143 stopped''',
-    'kit-asm': '''kit-asm — Check assembly references, usings and Unity dependencies.
+    'kit-asm': '''kit-asm — Check asm references, usings and Unity dependencies.
 
 CHECK THIS BRANCH
   check    [--base REF]     Unneeded usings; unused or missing references
   fix      [--base REF]     Remove unneeded usings, then freed references
-  compile  [--base REF]     Compile touched assemblies and their dependents
+  compile  [--base REF]     Compile touched asm and their dependents
   normalize-refs  string|guid [--apply] [--base REF] [--json]
                            Normalize outgoing references in touched asmdefs
 
 INSPECT THE PROJECT
-  refs     [ASM …]          References an assembly compiles without
+  refs     [ASM …]          References an asm compiles without
   usings   [ASM …]          Unnecessary usings; --list prints path:line
   engine   [ASM …]          UnityEngine dependencies and blockers
   core     [ASM …]          Unity-free noEngineReferences trees
@@ -129,29 +129,29 @@ INSPECT THE PROJECT
 
 OPTIONS
   --json                   Return a structured result for any command
-  --progress=jsonl         Stream assembly analysis and compilation progress on stderr
-  --details                check/fix: show retained imports by file and references by assembly
+  --progress=jsonl         Stream asm analysis and compilation progress on stderr
+  --details                check/fix: show retained imports by file and references by asm
   --apply                  refs/usings: edit, compile, restore if verification fails
   --only VALUE,…           refs/usings/engine/core: narrow the analysis
   --list                   usings: one path:line per unnecessary using
   --base REF               Branch base (or KIT_BASE, then branch.<name>.kitBase)
-  ASM                      Exact assembly name or unique dotted suffix
+  ASM                      Exact asm name or unique dotted suffix
 
 BEFORE YOU RUN
   Run from the Unity project root; compiler flags come from an imported template.
   normalize-refs previews by default and needs no Unity/compiler; --apply writes.
   check, refs, usings and normalize-refs offer to apply a terminal preview. Enter declines.
   ! fix and --apply edit source files.
-  check/fix compare Editor and Player DLLs before removing references in assemblies with #if.
-  ! check/fix warn, without blocking, on assemblies they cannot compile.
+  check/fix compare Editor and Player DLLs before removing references in asm with #if.
+  ! check/fix warn, without blocking, on asm they cannot compile.
 
 EXIT CODES
   0 done    1 findings / skipped edits / usage    2 compile errors''',
     'kit-csproj': '''kit-csproj — Synchronize existing Unity .csproj Compile lists.
 
-SELECT ASSEMBLIES
+SELECT Asm
   kit-csproj [--dry-run [--json]] [NAME …]
-                           All assemblies, or exact names / unique dotted suffixes
+                           All asm, or exact names / unique dotted suffixes
 
 WHAT CHANGES
   Adds missing .cs entries; removes deleted or moved entries.
@@ -161,10 +161,10 @@ WHAT CHANGES
 
 LIMITATIONS
   Does not create projects, update references, or regenerate the solution.
-  Assemblies without a .csproj are reported; open Unity to generate them.
+  Asm without a .csproj are reported; open Unity to generate them.
 
 EXIT CODES
-  0 synchronized    1 skipped project / usage / missing or ambiguous assembly / file error''',
+  0 synchronized    1 skipped project / usage / missing or ambiguous asm / file error''',
     'kit-wait': '''kit-wait — Wait for compilation in the open Unity editor.
 
 WORKFLOW
@@ -210,21 +210,21 @@ TOPICS = {
         'check': ('[--base REF] [--details] [--json]', 'Report unnecessary usings and unused/missing references.',
                   '--base REF  Comparison base (or KIT_BASE).\nIn a terminal, confirm [y/N] to apply findings. --json and redirected I/O only report.\nExit 0 clean or fixed; 1 outstanding findings / usage.'),
         'fix': ('[--base REF] [--details] [--json]', 'Remove unnecessary usings, then references freed by those removals.',
-                '--base REF  Comparison base (or KIT_BASE).\n! Edits source files; verification failures restore affected edits.\nReferences in assemblies with #if require byte-identical Editor and Player builds.\nUncompilable assemblies are warned about.\nExit 0 completed; 1 skipped / unverified / unapplied edits or usage.'),
-        'compile': ('[--base REF] [--json]', 'Compile branch-touched assemblies and their dependents.',
+                '--base REF  Comparison base (or KIT_BASE).\n! Edits source files; verification failures restore affected edits.\nReferences in asm with #if require byte-identical Editor and Player builds.\nUncompilable asm are warned about.\nExit 0 completed; 1 skipped / unverified / unapplied edits or usage.'),
+        'compile': ('[--base REF] [--json]', 'Compile branch-touched asm and their dependents.',
                     '--base REF  Comparison base (or KIT_BASE).\nRequires an imported compiler template. Unchanged reference builds are cached.\nExit 0 compiled or empty scope; 1 missing response file / usage; 2 compile errors.'),
         'normalize-refs': ('string|guid [--base REF] [--apply] [--json]',
                            'Normalize outgoing references in branch-touched asmdefs.',
-                           'string      Assembly names, e.g. Company.Runtime.\nguid        GUID:<value> from the referenced asmdef.meta.\n--base REF  Comparison base (or KIT_BASE); includes uncommitted/untracked changes.\n--apply     Write immediately. An interactive preview offers confirmation [y/N].\nSelects owners of changed .cs, .asmdef/.meta and .asmref/.meta files, even without scripts.\nOnly asmdef references change; asmref files, DLL references and package caches stay intact.\nUnresolved/ambiguous references or missing target GUIDs fail before any write.\nPreserves ordering, formatting, BOM and line endings. No Unity/compiler needed.\nExit 0 previewed/normalized/already normalized; 1 usage, resolution or file error.'),
-        'refs': ('[--apply] [--only ASM,…] [ASM …] [--json]', 'Find references an assembly compiles without.',
-                 '--apply       Edit and compile; restore edits if verification fails.\n--only ASM,…  Narrow to these references.\nASM           Exact assembly names or unique dotted suffixes.\nA terminal preview offers confirmation [y/N]. Exit 0 completed; 1 skipped / unverified / unapplied edits or usage.'),
+                           'string      Asm names, e.g. Company.Runtime.\nguid        GUID:<value> from the referenced asmdef.meta.\n--base REF  Comparison base (or KIT_BASE); includes uncommitted/untracked changes.\n--apply     Write immediately. An interactive preview offers confirmation [y/N].\nSelects owners of changed .cs, .asmdef/.meta and .asmref/.meta files, even without scripts.\nOnly asmdef references change; asmref files, DLL references and package caches stay intact.\nUnresolved/ambiguous references or missing target GUIDs fail before any write.\nPreserves ordering, formatting, BOM and line endings. No Unity/compiler needed.\nExit 0 previewed/normalized/already normalized; 1 usage, resolution or file error.'),
+        'refs': ('[--apply] [--only ASM,…] [ASM …] [--json]', 'Find references an asm compiles without.',
+                 '--apply       Edit and compile; restore edits if verification fails.\n--only ASM,…  Narrow to these references.\nASM           Exact asm names or unique dotted suffixes.\nA terminal preview offers confirmation [y/N]. Exit 0 completed; 1 skipped / unverified / unapplied edits or usage.'),
         'usings': ('[--apply] [--only NS,…] [--list] [ASM …] [--json]', 'Find unnecessary using directives.',
-                   '--apply      Edit and compile; restore edits if verification fails.\n--only NS,…  Narrow to these namespaces.\n--list       Print one path:line per unnecessary using.\nASM          Exact assembly names or unique dotted suffixes.\nNeeds a .NET SDK. A terminal preview offers confirmation [y/N] except with --list.\nExit 0 completed; 1 skipped / unverified / unapplied edits or usage.'),
+                   '--apply      Edit and compile; restore edits if verification fails.\n--only NS,…  Narrow to these namespaces.\n--list       Print one path:line per unnecessary using.\nASM          Exact asm names or unique dotted suffixes.\nNeeds a .NET SDK. A terminal preview offers confirmation [y/N] except with --list.\nExit 0 completed; 1 skipped / unverified / unapplied edits or usage.'),
         'engine': ('[--only TYPE,…] [ASM …] [--json]', 'Find code that compiles without UnityEngine and what blocks the rest.',
-                   '--only TYPE,…  Narrow to engine types.\nASM            Exact assembly names or unique dotted suffixes.\nRead-only. Requires an imported compiler template. Exit 0 done; 1 missing response file / usage.'),
+                   '--only TYPE,…  Narrow to engine types.\nASM            Exact asm names or unique dotted suffixes.\nRead-only. Requires an imported compiler template. Exit 0 done; 1 missing response file / usage.'),
         'core': ('[--only ASM,…] [ASM …] [--json]', 'Inspect Unity-free noEngineReferences dependency trees.',
-                 '--only ASM,…  Narrow to blockers.\nASM           Exact assembly names or unique dotted suffixes.\nRead-only; no Unity compiler setup needed. Exit 0 clean; 1 blockers / usage.\nWith --only, blockers are informational and do not fail the check.'),
-        'reset': ('[--json]', 'Forget cached assembly analysis results.',
+                 '--only ASM,…  Narrow to blockers.\nASM           Exact asm names or unique dotted suffixes.\nRead-only; no Unity compiler setup needed. Exit 0 clean; 1 blockers / usage.\nWith --only, blockers are informational and do not fail the check.'),
+        'reset': ('[--json]', 'Forget cached asm analysis results.',
                   '! Removes Library/kit-asm.json if present. Does not reset imports or reference builds.\nExit 0 done; 1 usage.'),
     },
     'kit-unity': {
@@ -239,14 +239,14 @@ TOPICS = {
         'pool': ('K [--max-editors N] [--json]', 'Create 2–8 disposable mirrors from an initialized primary mirror.',
                  'K  Requested pool size, from 2 through 8.\n--max-editors N  Save a local limit from 1 to K for kit-test and kit-unity. UT_MAX_EDITORS overrides it.\nExample: kit-unity pool 3 --max-editors 3\n! Copies project/import data and needs disk space.\nExit 0 done; 1 usage / busy / unsafe mirror.'),
         '--failed': ('', 'Rerun this checkout\'s recorded failures on their recorded platform.',
-                     'Cannot mix with a platform, names, namespaces, assemblies, categories or --names.\nDirect kit-unity does not read .kit-test-ignore.\nExit codes are the same as a normal kit-unity test run.'),
+                     'Cannot mix with a platform, names, namespaces, asm, categories or --names.\nDirect kit-unity does not read .kit-test-ignore.\nExit codes are the same as a normal kit-unity test run.'),
     },
     'kit-test': {
         'affected': ('[--transitive] [--base REF] [--plan] [--no-cache] [--net | --unity] [--json]',
-                     'Run EditMode tests in changed assemblies and their direct dependents.',
-                     'Uses the same Git base and changed assembly detection as kit-asm check. Asset changes do not widen selection.\n'
+                     'Run EditMode tests in changed asm and their direct dependents.',
+                     'Uses the same Git base and changed asm detection as kit-asm check. Asset changes do not widen selection.\n'
                      'Base priority is --base REF, then KIT_BASE, then branch.<name>.kitBase in Git config.\n'
-                     '--transitive also selects test assemblies that depend on a changed assembly indirectly.\n'
+                     '--transitive also selects test asm that depend on a changed asm indirectly.\n'
                      '--plan previews the selection and routing. --no-cache bypasses saved test verdicts.\n'
                      'Cannot combine with --all, --failed, --report, names or namespaces.'),
         'ignore': ('[NAME …] [-r TEXT | --remove | --set-reason TEXT] [--json]',
@@ -263,10 +263,10 @@ TOPICS = {
         '--code-only': ('[options]', 'Alias for kit-test affected --transitive.', 'See kit-test affected --help.'),
         '--plan': ('[--code-only | --all | NAME … | -n NS | --failed] [--net | --unity] [--json]',
                    'Preview cache, .NET and Unity routing without executing tests.',
-                   'Use kit-test affected --plan to preview the code-affected scope.\nRequires an existing compiler/template setup. Keeps previous results.\n--json outputs the plan as JSON.\n--unity does not combine with named selection, --failed or --net.\nOnly assemblies with excluded tests bypass result caching and routing learning.'),
-        '--unity': ('[--all] [--base REF] [--no-cache]', 'Run selected branch/full-scope assemblies in Unity only.',
+                   'Use kit-test affected --plan to preview the code-affected scope.\nRequires an existing compiler/template setup. Keeps previous results.\n--json outputs the plan as JSON.\n--unity does not combine with named selection, --failed or --net.\nOnly asm with excluded tests bypass result caching and routing learning.'),
+        '--unity': ('[--all] [--base REF] [--no-cache]', 'Run selected branch/full-scope asm in Unity only.',
                     'Cannot combine with names, --failed or --net. Cached verdicts can answer a run.\n--no-cache bypasses verdict reuse. .kit-test-ignore still applies.'),
-        '--net': ('[--all | NAME … | -n NS | --failed]', 'Run selected assemblies on .NET only.',
+        '--net': ('[--all | NAME … | -n NS | --failed]', 'Run selected asm on .NET only.',
                   'No Unity fallback and no result-verdict reuse. The project ignore list applies.\n[UnityTest] cases are listed in the Unity tail.\nAssemblies unavailable to the .NET compiler fail rather than silently passing.'),
     },
     'kit-wait': {

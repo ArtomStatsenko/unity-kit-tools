@@ -6,7 +6,7 @@
   kit-unity --failed                         last failures from this checkout
   kit-unity --exact FULL_NAME                one literal test case; repeat to select several
   kit-unity --names FILE                     exact test names, one per line
-  kit-unity -a ASSEMBLY                      whole test assemblies
+  kit-unity -a ASM                           whole test asm
   kit-unity report [platform] [name ...]     last failures, messages and stacks
   kit-unity log [platform] [--errors]        last log path or compile errors
   kit-unity status [--wait]                  current pool runs / await this run
@@ -207,7 +207,7 @@ class Options:
         if self.max_editors is not None and (self.command != 'pool' or self.max_editors > self.pool_size):
             die('--max-editors K requires pool N with 1 <= K <= N')
         if self.exact and (self.command or self.names or self.names_file or self.namespaces or self.assemblies or self.all):
-            die('--exact selects literal test cases and cannot be combined with another name or assembly selection')
+            die('--exact selects literal test cases and cannot be combined with another name or asm selection')
         if self.command in ('status', 'kill', 'pool', 'report', 'log'):
             if self.dry_run: die(f"{self.command} doesn't support --dry-run")
             if self.command in ('status', 'kill', 'pool') and self.has_scope():
@@ -245,9 +245,9 @@ class Scope:
                 return
         if options.assemblies:
             if names or options.namespaces or options.names_file or options.command == 'failed':
-                die("-a runs whole assemblies: it doesn't mix with names, -n, --names or --failed")
+                die("-a runs whole asm: it doesn't mix with names, -n, --names or --failed")
             self.assembly_names = ';'.join(options.assemblies)
-            self.filter = 'assemblies ' + ','.join(options.assemblies)
+            self.filter = 'asm ' + ','.join(options.assemblies)
         if options.exact or options.names_file or options.command == 'failed':
             if options.names_file and (names or options.namespaces or options.command == 'failed'):
                 die("--names doesn't mix with names, -n or --failed")
@@ -611,7 +611,7 @@ def assembly_first_framework(src, mirror, editor, requested):
             patched.chmod(patched.stat().st_mode | stat.S_IWUSR)
             patched.write_text(content, encoding='utf-8')
         staged.rename(target)
-    print('filter  · prepared assembly-first Unity Test Framework in the mirror')
+    print('filter  · prepared asm-first Unity Test Framework in the mirror')
     return target
 
 

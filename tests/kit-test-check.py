@@ -928,7 +928,7 @@ with patch.object(graph, "pool_size", return_value=2), patch.dict(graph.START, {
     expect("use the measured heavy assembly alone and cover every other assembly by one exclusion",
            slots, [[([("A", [])], "assemblies")], [([("A", [])], "complement")]])
 code, _, calls, out = run_main(["N.ATests", "--unity"], {"A": None}, ["A"], pair)
-expect("--unity: names are refused, nothing runs", (code, calls, "--unity runs whole test assemblies" in out), (4, [], True))
+expect("--unity: names are refused, nothing runs", (code, calls, "--unity runs whole test asm" in out), (4, [], True))
 
 for argv, branch in ((["--all", "--no-cache"], None), ([], ["New", "Old"]), ([], ["New"])):
     code, ran, unity, _ = run_main(argv, {"Old": None, "New": None}, ["Old"], old, red={"N.NewTests.T": "Failed"}, branch=branch)
@@ -1778,7 +1778,7 @@ code, ran, calls, out = run_main(["--all", "--unity", "--plan"], {"A": None, "B"
                                  {"N.ATests": {"asm": "A", "tests": ["N.ATests.T"], "sec": 1}, "N.BTests": {"asm": "B", "tests": ["N.BTests.T"], "sec": 1}},
                                  verdicts={"key-B": {"asm": "B", "at": 1, "failed": [], "cases": 1}})
 expect("--plan --unity: A whole in Unity, B from the cache, nothing ran",
-       (code, ran, calls, "A  Unity, whole" in out, "1 test assemblies passed with the same inputs" in out), (0, [], [], True, True))
+       (code, ran, calls, "A  Unity, whole" in out, "1 test asm passed with the same inputs" in out), (0, [], [], True, True))
 
 # --report: the last run's failures from what it left — Unity's XML, the compile errors —, names narrow them; no run.
 with tempfile.TemporaryDirectory() as root:
@@ -1882,7 +1882,7 @@ expect("expected: names (half of N.A), a regex, whole assemblies, nothing known"
 run = {"net": {"done": 3, "total": 8}, "unity": {"1.1": {"started": 0, "expect": 100}, "1.2": {"started": 0, "expect": 30}, "2.1": {"started": 0}}}
 expect("progress: one line for status and the board", graph.progress(run, now=40), ".NET 3/8 · unity 1.1 40s of ~1m40s · unity 1.2 40s, over ~30s · unity 2.1 40s")
 expect("periodic progress shows completed .NET assemblies and active Unity runs",
-       graph.progress(run, now=40, show_time=False), ".NET 3/8 test assemblies done · Unity 3 active runs")
+       graph.progress(run, now=40, show_time=False), ".NET 3/8 asm done · Unity 3 active runs")
 expect("periodic progress counts a single Unity run with a group suffix",
        graph.progress({"unity": {"1.2a": {"started": 0}}}, show_time=False), "Unity 1 active run")
 active = {"net": {"done": 90, "total": 91}, "unity": {"1.1": {"what": "2 asm"},

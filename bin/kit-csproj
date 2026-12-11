@@ -2,12 +2,12 @@
 """Bring the <Compile> lists of Unity's csproj files in line with the .cs files on disk, without Unity.
 
   kit-csproj                  every csproj in the repo root
-  kit-csproj NAME ...         only these assemblies (exact names or unique dotted suffixes)
+  kit-csproj NAME ...         only these asm (exact names or unique dotted suffixes)
   kit-csproj --dry-run [--json] [NAME ...]  report changes without writing
 
 A .cs belongs to the nearest .asmdef above it (Assets/ and Packages/, tracked or new, Unity's
 hidden `~` and `.` folders skipped). Adds the missing files, drops the deleted and moved ones.
-References, new assemblies and the .sln still need Unity: an asmdef without a csproj is reported.
+References, new asm and the .sln still need Unity: an asmdef without a csproj is reported.
 """
 import codecs
 import json
@@ -50,15 +50,15 @@ def owned_files(root):
         if path.endswith((".asmdef", ".asmref")):
             folder = os.path.dirname(path)
             if folder in owners:
-                die(f"ambiguous assembly ownership: {owners[folder]} and {path}")
+                die(f"ambiguous asm ownership: {owners[folder]} and {path}")
             owners[folder] = path
         if path.endswith(".asmdef"):
             with open(os.path.join(root, path), encoding="utf-8-sig") as file:
                 name = json.load(file)["name"]
             if not isinstance(name, str) or not name or any(part in name for part in ("/", "\\", "\0")):
-                die(f"invalid assembly name in {path}")
+                die(f"invalid asm name in {path}")
             if name in assemblies:
-                die(f"duplicate assembly name: {name}")
+                die(f"duplicate asm name: {name}")
             assemblies.add(name)
             names[os.path.dirname(path)] = name
             meta = os.path.join(root, path + ".meta")
@@ -67,7 +67,7 @@ def owned_files(root):
                     match = re.search(r"^guid: (\w+)", file.read(), re.M)
                 if match:
                     if match[1] in guids:
-                        die(f"duplicate assembly GUID in {path} and assembly {guids[match[1]]}")
+                        die(f"duplicate asm GUID in {path} and asm {guids[match[1]]}")
                     guids[match.group(1)] = name
     for path in paths:
         if path.endswith(".asmref"):
@@ -137,7 +137,7 @@ def main(args):
             if not matches:
                 die(f"no asmdef named {arg}")
             if len(matches) > 1:
-                die(f"ambiguous assembly {arg}: {', '.join(matches)}; use its full name")
+                die(f"ambiguous asm {arg}: {', '.join(matches)}; use its full name")
             names.append(matches[0])
     elif not any(f.endswith(".csproj") for f in os.listdir(root)):
         die(f"no csproj in {root} (a worktree has none; run in the checkout Unity opened)")

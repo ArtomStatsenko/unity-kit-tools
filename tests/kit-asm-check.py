@@ -62,14 +62,14 @@ try:
     prune.resolve_names(["Savng"], info)
     expect("unknown name", "accepted", "refused")
 except SystemExit as stop:
-    expect("unknown name", str(stop.code), "✗ no such assembly: Savng")
+    expect("unknown name", str(stop.code), "✗ no such asm: Savng")
 
 for names, assemblies_ in [(["Saving"], {"Company.Saving": {}, "Other.Saving": {}})]:
     try:
         prune.resolve_names(names, assemblies_)
         expect("ambiguous suffix", "accepted", "refused")
     except SystemExit as stop:
-        expect("ambiguous suffix names all matches", "ambiguous assembly Saving: Company.Saving, Other.Saving" in str(stop.code), True)
+        expect("ambiguous suffix names all matches", "ambiguous asm Saving: Company.Saving, Other.Saving" in str(stop.code), True)
 expect("exact name wins over a suffix", prune.resolve_names(["Saving"], {"Saving": {}, "Company.Saving": {}}), ["Saving"])
 expect("display preserves unrelated namespaces", prune.short("Company.Saving"), "Company.Saving")
 try:
@@ -159,9 +159,9 @@ expect("progress takes the verify label", prune.bee_progress(0, 0, 3, "verify")[
 found = [("UI.Menu", "using R3;")] * 3 + [("Cell", "using R3;"), ("Cell", "using System;"), ("Gizmo", "using Foo;")]
 expect("usings summary: top rows, a tail that adds up, the #if files, the hint", prune.usings_summary(found, ["A/B.cs"], top=2), [
     "by directive · 3, the most first", "    4  using R3;", "    1  using System;", "    · 1 more directive, 1 using", "",
-    "by assembly · 3, the most first", "    3  UI.Menu", "    2  Cell", "    · 1 more assembly, 1 using", "",
+    "by asm · 3, the most first", "    3  UI.Menu", "    2  Cell", "    · 1 more asm, 1 using", "",
     "held for profile verification · 1", "    A/B.cs", "",
-    "details: kit-asm usings <assembly …> · every line: --list"])
+    "details: kit-asm usings <asm …> · every line: --list"])
 
 expect("using targets", [prune.using_target(d) for d in ("using R3;", "using static R3.Observable;", "using Rx = R3;",
        "global using System.Linq;", "using R3.Triggers;  // why", "class A { }")],
@@ -405,7 +405,7 @@ with tempfile.TemporaryDirectory() as root, contextlib.chdir(root):
         prune.load()
         expect("duplicate assembly names", "accepted", "refused")
     except SystemExit as stop:
-        expect("duplicate assembly names fail before edits", "duplicate assembly name Acme.Game" in str(stop.code), True)
+        expect("duplicate assembly names fail before edits", "duplicate asm name Acme.Game" in str(stop.code), True)
     prune.template_root.cache_clear(); prune.foreign_asmdefs.cache_clear(); prune.was_ours.cache_clear()
 
 # candidates: a tracked script deleted from the disk (Unity deletes without git rm) is no source, not a crash

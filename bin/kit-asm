@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""kit-asm — unused asmdef references and usings, and how far assemblies are from Unity-free
+"""kit-asm — unused asmdef references and usings, and how far asm are from Unity-free
 
 Your branch — what it changed since its base, untracked files too
   check    [--base REF]                       unneeded usings, unused or missing references · exit 1
   fix      [--base REF]                       remove them: usings, then the references that frees
   compile  [--base REF]                       compile what it touched and ours above it · exit 2
-                                              exit 1 if any assembly has no rsp
-                                              (an unchanged reference assembly comes from
+                                              exit 1 if any asm has no rsp
+                                              (an unchanged reference asm comes from
                                               ~/.cache/kit-asm/ref, kept two weeks)
   normalize-refs string|guid [--base REF] [--apply]
                                               normalize references in branch-touched asmdefs
                                               (preview by default; no compiler needed)
 
-Whole project — or only the assemblies named
-  refs     [--apply] [--only ASM,…] [asm …]   references an assembly compiles without
+Whole project — or only the asm named
+  refs     [--apply] [--only ASM,…] [asm …]   references an asm compiles without
   usings   [--apply] [--only NS,…] [--list] [asm …]
                                               unnecessary usings: a summary, per file for named
-                                              assemblies, one path:line each with --list
+                                              asm, one path:line each with --list
   engine   [--only TYPE,…] [asm …]          what compiles without UnityEngine, what holds the rest
   core     [--only ASM,…] [asm …]             noEngineReferences trees that are Unity-free · exit 1
   reset                                       forget the cached results
@@ -29,7 +29,7 @@ Options
   --only       narrow to these references / namespaces / engine types / blockers
   --base REF   the base (or KIT_BASE, then branch.<name>.kitBase in Git config)
                otherwise use the nearest of the remote's default branch, origin/main, origin/master and local main/master
-  asm          an exact assembly name or an unambiguous dotted suffix
+  asm          an exact asm name or an unambiguous dotted suffix
 
 Good to know
   · Run from the repo root, any worktree. No Unity needed: flags and package references come from
@@ -39,7 +39,7 @@ Good to know
   · check and fix also try remaining single-line imports in file and namespace headers. A second-pass removal
     keeps its line break and must preserve the compiled DLL, XML documentation and diagnostics.
   · A removal can free another: rerun after --apply. usings needs a .NET SDK.
-  · check and fix only warn about an assembly they cannot compile (new, broken): it does not block.
+  · check and fix only warn about an asm they cannot compile (new, broken): it does not block.
 
 Exit  0 done · 1 something to fix, skipped or not edited, or a usage error · 2 compile errors
 """
@@ -294,7 +294,7 @@ def verify_edits(edited):
     with cf.ThreadPoolExecutor(JOBS) as pool:
         results = run_all(pool, compile_run, names, "Compile edits", lambda result: result[0] is False, "failed", hit_marker="✗")
     if any(ok is None for ok, _ in results):
-        say(f"! verify · an edited assembly has no rsp in the template · the edits are not verified, {plural(restore_edits(), 'file')} put back")
+        say(f"! verify · an edited asm has no rsp in the template · the edits are not verified, {plural(restore_edits(), 'file')} put back")
         return False
     errors = located_errors(stdout for _, stdout in results)
     broken = [(name, stdout) for name, (ok, stdout) in zip(names, results) if ok is False]
@@ -304,7 +304,7 @@ def verify_edits(edited):
     if not errors:  # the compiler failed with no error CS line (a crash, a bad option): not a pass
         for name, stdout in broken:
             print(f"{short(name)}: the compiler failed, no error CS line · " + " | ".join(stdout.strip().splitlines()[-3:])[:300])
-        die(f"the edited assemblies could not be compiled · the edits are not verified, {plural(restore_edits(), 'file')} put back")
+        die(f"the edited asm could not be compiled · the edits are not verified, {plural(restore_edits(), 'file')} put back")
     for error in errors:
         print(error)
     blamed = blame(errors, edited, dirs)
@@ -312,7 +312,7 @@ def verify_edits(edited):
         print(f"edited files the errors are in · {len(blamed)}")
         for path in blamed:
             print("    " + os.path.basename(path))
-    die(f"the edited assemblies do not compile · the edits break them, {plural(restore_edits(), 'file')} put back")
+    die(f"the edited asm do not compile · the edits break them, {plural(restore_edits(), 'file')} put back")
 
 
 EDITED = {}  # path -> (original bytes, last written bytes and version)
@@ -566,12 +566,12 @@ def load():
         asmdef = json.load(open(path, encoding="utf-8-sig"))
         name = asmdef.get("name")
         if not isinstance(name, str) or not name or any(part in name for part in ("/", "\\", "\0")):
-            die(f"invalid assembly name in {path}")
+            die(f"invalid asm name in {path}")
         refs = asmdef.get("references", [])
         if not isinstance(refs, list) or any(not isinstance(ref, str) for ref in refs):
             die(f"invalid references in {path}")
         if name in info:
-            die(f"duplicate assembly name {name}: {info[name]['path']} and {path}")
+            die(f"duplicate asm name {name}: {info[name]['path']} and {path}")
         info[name] = dict(path=path, dir=os.path.dirname(path), d=asmdef)
         meta = re.search(r"guid: (\w+)", open(path + ".meta", encoding="utf-8-sig").read()) if os.path.exists(path + ".meta") else None
         if meta:  # a new asmdef Unity has not imported yet has no .meta: nothing references it by GUID
@@ -671,9 +671,9 @@ def resolve_names(names, info):
     for name in names:
         matches = [name] if name in info else sorted(full for full in info if full.endswith("." + name))
         if not matches:
-            die(f"no such assembly: {name}")
+            die(f"no such asm: {name}")
         if len(matches) > 1:
-            die(f"ambiguous assembly {name}: {', '.join(matches)}; use its full name")
+            die(f"ambiguous asm {name}: {', '.join(matches)}; use its full name")
         only.append(matches[0])
     return sorted(set(only))
 
@@ -927,7 +927,7 @@ def template_note():
 
 
 def no_rsp():
-    return f"no rsp in {BASE}/Library — a new assembly Unity has not compiled there yet"
+    return f"no rsp in {BASE}/Library — a new asm Unity has not compiled there yet"
 
 
 def csc_errors(stdout):
@@ -1121,7 +1121,7 @@ def refs(apply, names, targets=(), interactive=False):
         for name, found in missing.items():
             for ref in found:
                 holders[ref].append(short(name))
-        print(f"missing · {len(holders)} · references to assemblies that no longer exist" + ("" if apply else ", --apply drops them"))
+        print(f"missing · {len(holders)} · references to asm that no longer exist" + ("" if apply else ", --apply drops them"))
         for ref, names_ in sorted(holders.items()):
             print(f"    {ref} · {len(names_)}: {', '.join(sorted(names_))}")
     removals = {name: final.get(name, []) + missing.get(name, []) for name in set(final) | set(missing)}
@@ -1391,7 +1391,7 @@ def engine(names, targets=()):
     if not held:
         sys.exit(1 if JSON_RESULT["no_response"] else 0)
     reach = collections.Counter(type_ for uses, api, _ in held.values() for type_ in set(uses) | set(api))
-    print(f"blockers · {len(reach)} — how many of the blocked assemblies each engine type reaches")
+    print(f"blockers · {len(reach)} — how many of the blocked asm each engine type reaches")
     for type_, count in sorted(reach.items(), key=lambda item: (-item[1], item[0])):
         print(f"    {count:>3} {type_}")
     print(f"blocked · {len(held)} — engine types the sources use, those reached through an API, other errors")
@@ -1488,7 +1488,7 @@ def core(names, targets=()):
         print("    " + short(name))
     if bad:
         reach = collections.Counter(ref for name in bad for ref in blockers[name])
-        print(f"blockers · {len(reach)} — how many of the blocked assemblies each one reaches")
+        print(f"blockers · {len(reach)} — how many of the blocked asm each one reaches")
         for ref, count in sorted(reach.items(), key=lambda item: (-item[1], item[0])):
             print(f"    {count:>3} {blocker(ref)}")
         print(f"blocked · {len(bad)} — direct blockers, then transitive ones with the reference chain")
@@ -1897,7 +1897,7 @@ def usings_summary(found, kept, top=10):
     width = len(str(max(count for _, count in by_directive + by_assembly)))
     out = []
     for title, rows, noun in (("by directive", by_directive, ("directive", "directives")),
-                              ("by assembly", by_assembly, ("assembly", "assemblies"))):
+                              ("by asm", by_assembly, ("asm", "asm"))):
         out.append(f"{title} · {len(rows)}, the most first")
         out += [f"    {count:>{width}}  {label}" for label, count in rows[:top]]
         if len(rows) > top:
@@ -1910,7 +1910,7 @@ def usings_summary(found, kept, top=10):
         if len(kept) > 5:
             out.append(f"    · {plural(len(kept) - 5, 'more file')}, see --list")
         out.append("")
-    out.append("details: kit-asm usings <assembly …> · every line: --list")
+    out.append("details: kit-asm usings <asm …> · every line: --list")
     return out
 
 
@@ -2179,7 +2179,7 @@ def normalize_refs(form, apply, base=None, as_json=False, interactive=False):
         if not apply:
             return
         if branch_changes(base)[0] != changed or LAST_BASE != checked_base or normalization_inputs() != before:
-            die("branch scope or assembly definitions changed since preview · nothing edited, rerun")
+            die("branch scope or asm definitions changed since preview · nothing edited, rerun")
     if apply:
         if any(read(path) != raw for path, (raw, _) in edits.items()):
             die("an asmdef changed during the run · nothing edited, rerun")

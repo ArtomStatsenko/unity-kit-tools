@@ -61,12 +61,12 @@ with tempfile.TemporaryDirectory() as tmp:
     assert failed.returncode == 1 and 'no asmdef' in json.loads(failed.stdout)['error']
     write('Assets/A/conflict.asmref', '{"reference":"A"}')
     failed = run('--dry-run', '--json')
-    assert failed.returncode == 1 and 'ambiguous assembly ownership' in json.loads(failed.stdout)['error']
+    assert failed.returncode == 1 and 'ambiguous asm ownership' in json.loads(failed.stdout)['error']
     (root/'Assets/A/conflict.asmref').unlink()
     write('Assets/A/A.asmdef.meta', 'guid: duplicate\n')
     write('Assets/A/B/B.asmdef.meta', 'guid: duplicate\n')
     failed = run('--dry-run', '--json')
-    assert failed.returncode == 1 and 'duplicate assembly GUID' in json.loads(failed.stdout)['error']
+    assert failed.returncode == 1 and 'duplicate asm GUID' in json.loads(failed.stdout)['error']
     (root/'Assets/A/B/B.asmdef.meta').unlink()
     write('Assets/A/A.asmdef', '{bad')
     failed = run('--dry-run', '--json')
