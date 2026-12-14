@@ -482,6 +482,13 @@ with tempfile.TemporaryDirectory() as root, contextlib.chdir(root):
     with_dll = prune.input_snapshot([])
     open("Assets/Plugins/P/P.dll", "w").write("v2, longer")
     expect("fingerprint: a plugin DLL replaced changes the key", prune.input_snapshot([]) != with_dll, True)
+    source = "Assets/Game/A/Gen.cs"
+    before = prune.input_snapshot([])
+    stat = os.stat(source)
+    os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns - 1_000_000_000))
+    after = prune.input_snapshot([])
+    expect("fingerprint: dating a source to its last commit preserves the snapshot and cache key",
+           (after, prune.cache_key([], after)), (before, prune.cache_key([], before)))
     for rel in ("Assets/Plugins/P/P.dll", "Packages/P/P.dll"):
         with open(rel, "wb") as stream: stream.write(b"aa")
         before_hash, before_fingerprint = prune.file_sha(rel), prune.input_snapshot([])

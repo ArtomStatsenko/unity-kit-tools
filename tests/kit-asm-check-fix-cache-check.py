@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
         asm["EDITED"].clear()
         return True
 
-    def invoke(command, answer=None, expected=0, *, base="base", details=False):
+    def invoke(command, answer=None, expected=0, *, base="base", details=False, expect_prompt=True):
         flags = [command, "--base", base] + (["--json"] if answer is None else [])
         if details:
             flags.append("--details")
@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
                 assert stop.code == expected, (stop.code, out.getvalue())
             else:
                 raise AssertionError("missing command exit code")
-            assert prompt.called == (answer is not None)
+            assert prompt.called == (answer is not None and expect_prompt)
         invoke.text = out.getvalue()
         return dict(asm["JSON_RESULT"])
 
@@ -77,6 +77,22 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
             return "y"
         invoke("check", concurrent_edit, expected="✗ 1 C# file changed · nothing edited, rerun", base="other")
         assert source.read_text().startswith("// user edit")
+
+        def change_during_analysis(*_):
+            source.write_text("// user edit\n" + original)
+            return {}, {}, {}
+
+        for phase in ("rebuild", "scan"):
+            source.write_text(original)
+            cache_before = asm["read_cache"]()
+            refs_before = refs.call_count
+            with patch.dict(asm, {phase: Mock(side_effect=change_during_analysis)}):
+                invoke("check", "y", base="stale", details=True, expect_prompt=False,
+                       expected=f"✗ 1 C# file changed · nothing edited, rerun\n    modified  {path}")
+            assert "➤ Removals" not in invoke.text
+            assert refs.call_count == refs_before
+            assert asm["read_cache"]() == cache_before
+            assert source.read_text() == "// user edit\n" + original
 
         source.write_text("class A {}\n")
         refs.return_value = ({"B": ["Unused.Ref"]}, {}, {})

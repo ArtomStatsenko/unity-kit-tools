@@ -978,9 +978,9 @@ def candidates(info, guid, check_profiles=False):
 
 
 def input_snapshot(only, profiles=False):
-    """Everything the result depends on: the sources Unity compiles (from the disk: git-ignored ones too), every
-    asmdef, asmref and .meta under Assets and Packages, the plugin DLLs, Unity's rsp/ref.dll, this script, the
-    name filter."""
+    """Content hashes of the sources Unity compiles (from the disk: git-ignored ones too), every
+    asmdef, asmref and .meta under Assets and Packages, the plugin DLLs, Unity's rsp/ref.dll, this script,
+    and the selected compiler profiles."""
     # .asmdef, .asmref and their .meta, ours, plugins' and embedded packages': the GUIDs references resolve by
     stage("Check cache inputs")
     files = on_disk("Assets/**/*.cs") + on_disk("Packages/**/*.cs") + on_disk("Assets/**/*.asm?ef*") + on_disk("Packages/**/*.asm?ef*")
@@ -1000,12 +1000,14 @@ def input_snapshot(only, profiles=False):
     inputs = {}
     for path in sorted({Path(os.path.abspath(path)) for path in files}):
         try:
-            stat = path.stat()
-        except OSError:  # deleted since the listing
+            digest = file_sha(str(path))
+        except FileNotFoundError:  # deleted between stat and open
             continue
-        identity = file_sha(str(path)) if os.name == "nt" else (stat.st_ino, stat.st_ctime_ns)
-        label = path.relative_to(root) if path.is_relative_to(root) else path
-        inputs[label.as_posix()] = (stat.st_mtime_ns, stat.st_size, identity)
+        except OSError as error:
+            die(f"cannot hash compiler input {path} · {error}")
+        if digest is not None:
+            label = path.relative_to(root) if path.is_relative_to(root) else path
+            inputs[label.as_posix()] = digest
     return inputs
 
 
@@ -1034,6 +1036,12 @@ def write_cache(cache):
     with open(temp, "w", encoding="utf-8") as stream:  # then a rename: a run stopped mid-write, or one beside it, never reads half a file
         json.dump(dict(list(cache.items())[-CACHE_SLOTS:]), stream)
     os.replace(temp, CACHE)
+
+
+def save_cache_entry(cache, slot, entry):
+    cache.pop(slot, None)  # the newest last: write_cache keeps the last CACHE_SLOTS
+    cache[slot] = entry
+    write_cache(cache)
 
 
 def changed_inputs(before, after, outcome, details=False):
@@ -1068,9 +1076,7 @@ def cache_result(cache, slot, entry, before, after, details=False):
     if message := changed_inputs(before, after, "uncached · rerun", details):
         say(f"! {message}")
         return
-    cache.pop(slot, None)  # the newest last: write_cache keeps the last CACHE_SLOTS
-    cache[slot] = entry
-    write_cache(cache)
+    save_cache_entry(cache, slot, entry)
 
 
 def refs(apply, names, targets=(), interactive=False):
@@ -2264,6 +2270,13 @@ def check(apply, base=None, interactive=False, details=False):
     # other changed files, report other usings
     scope_digest = hashlib.sha1(repr((LAST_BASE, sorted(files))).encode()).hexdigest()
     start = input_snapshot(targets, profiles=True)
+
+    def require_current_inputs():
+        current = input_snapshot(targets, profiles=True)
+        if current != start:
+            stage(None)
+            die(changed_inputs(start, current, "nothing edited, rerun", details))
+
     key, slot = f"{cache_key(targets, start)} {version} {scope_digest}", f"check {targets!r}"
     cache = read_cache()
     entry = cache.get(slot, {})
@@ -2273,8 +2286,10 @@ def check(apply, base=None, interactive=False, details=False):
               and set(entry["unused"]) | set(entry["missing"]) <= set(targets))
     if not cached:
         rebuild(targets)
+        require_current_inputs()
         say("➤ Imports")
         diagnostics, using_skips = scan_usings(targets, csc, analyzers, files)
+        require_current_inputs()
         diagnostics = [item for item in diagnostics if item[1] in files]
         found = [(path, line, split_lines(read(path).decode("utf-8-sig", "ignore"))[line - 1][0].strip())
                  for _, path, line in diagnostics]
@@ -2297,11 +2312,12 @@ def check(apply, base=None, interactive=False, details=False):
     if cached:
         unused, ref_skips, held, missing = (entry[k] for k in ("unused", "ref_skips", "held", "missing"))
     elif not apply:
+        require_current_inputs()
         unused, ref_skips, held = scan(info, guid, compiled, True) if compiled else ({}, {}, {})
         missing = checked_missing_refs(info, guid, targets, held)
-        cache_result(cache, slot, dict(key=key, found=found, with_if=with_if, extra=extra, using_skips=using_skips,
-                                       unused=unused, ref_skips=ref_skips, held=held, missing=missing),
-                     start, input_snapshot(targets, profiles=True), details)
+        require_current_inputs()
+        save_cache_entry(cache, slot, dict(key=key, found=found, with_if=with_if, extra=extra, using_skips=using_skips,
+                                           unused=unused, ref_skips=ref_skips, held=held, missing=missing))
     if not apply:
         issues = report_check(False, info, findings, held_usings, unused, missing, using_skips | ref_skips, held, cached, details)
         if not issues:
@@ -2319,8 +2335,7 @@ def check(apply, base=None, interactive=False, details=False):
     if cached and (editable or extra or unused or missing):
         say("reusing check results")
         rebuild(targets)  # resolve the current ref-only DLL paths for final verification
-    if message := changed_inputs(start, input_snapshot(targets, profiles=True), "nothing edited, rerun", details):
-        die(message)
+    require_current_inputs()
     not_edited = apply_usings(editable, hint=False) if editable else []
     apply_remaining_usings(extra)
     edited = sorted((set(editable) - set(not_edited)) | {p for hits in extra.values() for p, _, _ in hits})
