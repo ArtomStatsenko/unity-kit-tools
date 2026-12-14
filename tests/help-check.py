@@ -71,6 +71,9 @@ for tool in kit_help.ROOTS:
     assert '\x1b[36m' in colored
     assert max(map(len, plain.splitlines())) <= 100, tool
 with patch.dict(os.environ, {'TERM': 'xterm-256color'}, clear=True), contextlib.redirect_stdout(Terminal()):
+    if os.name == 'nt':
+        assert '\x1b[' not in kit_help.render('kit-test')
+        os.environ['WT_SESSION'] = 'test-session'
     assert '\x1b[' in kit_help.render('kit-test')
     with patch.dict(os.environ, {'NO_COLOR': ''}):
         assert '\x1b[' not in kit_help.render('kit-test')
