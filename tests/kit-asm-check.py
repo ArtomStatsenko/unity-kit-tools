@@ -106,6 +106,14 @@ with tempfile.TemporaryDirectory() as root:
 
 out = "Assets/A.cs(3,1): warning IDE0005: Using directive is unnecessary.\n/r/Kit/Assets/A.cs(3,1): warning IDE0005: again\nAssets/B.cs(1,1): warning CS0168: x\n"
 expect("IDE0005 lines, relative and absolute paths, once", prune.ide0005_lines(out, "/r/Kit"), [(os.path.normpath("Assets/A.cs"), 3)])
+with tempfile.TemporaryDirectory() as root:
+    Path(root, "A.cs").write_text("using A;\n/*/\nusing Commented;\n*/\nusing B;\nusing Keep;\n")
+    expect("IDE0005 span covers imports across comments and excludes the next line",
+           prune.ide0005_lines("A.cs(1,1,6,1): warning IDE0005: Unnecessary using", root), [("A.cs", 1), ("A.cs", 5)])
+out = "A.cs(2,7,4,9): warning CS1591: A\nB.cs(2,7): warning CS1591: B\nwarning CS0001: C\n"
+expect("only locations in edited files shift back, preserving columns and warning text",
+       prune.normalized_diagnostics(out, {"A.cs": {1, 3}}),
+       ["A.cs(4,7,6,9): warning CS1591: A", "B.cs(2,7): warning CS1591: B", "warning CS0001: C"])
 source = "using System;\r\nusing Foo;\r\nusing static Bar.Baz;\r\nnamespace N { }\r\n"
 expect("lone usings are dropped, CRLF kept", prune.drop_lines(source, {2, 3}), "using System;\r\nnamespace N { }\r\n")
 expect("a line that is not a using is refused", prune.drop_lines(source, {4}), None)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the second fix pass with the SDK compiler and the real IDE0005 analyzer."""
+"""Exercise import detection and removal with the SDK compiler and the real IDE0005 analyzer."""
 import os
 from pathlib import Path
 import runpy
@@ -21,11 +21,12 @@ with tempfile.TemporaryDirectory() as root:
     Path("Assets").mkdir()
     source = Path("Assets/Test.cs")
     source.write_text("""using System.Text;
+using System.Globalization;
 using UnityEngine;
 using Specific;
 using Fallback;
 namespace Fixture {
-    static class Test {
+    public static class Test {
         public static async System.Threading.Tasks.Task Check() {
             "text".Trim();
             await System.Threading.Tasks.Task.CompletedTask;
@@ -55,9 +56,9 @@ namespace Fallback {
     asm.update(REPO=root, TMP=root, BASE=root, CSC=csc, DOTNET="dotnet", OURS={name: "Assets"},
                rsp_lines=lambda *args: (flags, files), input_snapshot=lambda _: {str(source): source.read_bytes()})
     ok, found, errors = asm["unused_usings"](name, csc, analyzers)
-    assert ok and found == [(os.path.normpath(str(source)), 1)], (found, errors)
+    assert ok and found == [(os.path.normpath(str(source)), 1), (os.path.normpath(str(source)), 2)], (found, errors)
     original = source.read_bytes()
-    first_pass = {source.as_posix(): [1]}
+    first_pass = {source.as_posix(): [1, 2]}
     assert not asm["apply_usings"](first_pass)
     after_first_pass = source.read_bytes()
 
@@ -84,7 +85,7 @@ namespace Fallback {
     assert all("using Fallback;" in trial for trial in compared), "required type should be rejected before emit"
     assert any("using Specific;" not in trial for trial in compared), "overload change must reach the DLL comparison"
     assert plan == {name: [(source.as_posix(), 1, "using UnityEngine;")]}, plan
-    assert asm["original_line"](source.as_posix(), 1, first_pass) == 2
+    assert asm["original_line"](source.as_posix(), 1, first_pass) == 3
     assert source.read_bytes() == after_first_pass.replace(b"using UnityEngine;" + os.linesep.encode(), b"")
     assert asm["restore_edits"]() == 1 and source.read_bytes() == original
     # One file can contain both removable and held imports. The editor import
@@ -161,4 +162,4 @@ namespace Mixed {
     asm["EDITOR_ONLY"].add(name)
     assert not asm["held_using_lines"]([(name, path, 1)], info)
     os.chdir(Path(__file__).resolve().parents[1])
-print("✓ fix removes the awaiter false negative and preserves extension overload resolution")
+print("✓ fix removes grouped unused imports and the awaiter false negative, preserving overload resolution")

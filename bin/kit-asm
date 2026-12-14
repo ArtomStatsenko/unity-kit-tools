@@ -37,7 +37,7 @@ Good to know
   · Checked with Unity's compiler and the editor's defines, so Rider may still flag a removal.
     check/fix verify imports in conditional code per directive. refs keeps references guarded by #if.
   · check and fix also try remaining single-line imports in file and namespace headers. A second-pass removal
-    keeps its line break and must preserve the compiled DLL, XML documentation and diagnostics.
+    must preserve the compiled DLL, XML documentation and diagnostics after accounting for deleted lines.
   · A removal can free another: rerun after --apply. usings needs a .NET SDK.
   · check and fix only warn about an asm they cannot compile (new, broken): it does not block.
 
@@ -1566,23 +1566,61 @@ def unused_usings(name, csc, analyzers):
     config = workdir + "/usings.globalconfig"
     open(config, "w", encoding="utf-8").write("is_global = true\ndotnet_diagnostic.IDE0005.severity = warning\n")
     # IDE0005 runs only with documentation parsing on, hence -doc
-    ok, stdout = compile_run(name, csc=csc, extra=[f'-doc:"{workdir}/{name}.xml"', f'-analyzerconfig:"{config}"',
+    ok, stdout = compile_run(name, csc=csc, extra=["-errorendlocation", f'-doc:"{workdir}/{name}.xml"', f'-analyzerconfig:"{config}"',
                                                    *(f'-analyzer:"{dll}"' for dll in analyzers)])
     own = {os.path.normpath(path) for path in scripts(OURS[name])}  # not a generated file, nor one #line names
-    return ok, [hit for hit in ide0005_lines(stdout, REPO) if hit[0] in own], csc_errors(stdout)
+    return ok, ide0005_lines(stdout, REPO, own), csc_errors(stdout)
 
 
-def ide0005_lines(stdout, repo):
+USING_LINE = re.compile(r"\s*(global\s+)?using\s[^{};]*;\s*")
+
+
+def ide0005_lines(stdout, repo, own=None):
     """[(repo-relative file, 1-based line)] from the compiler's IDE0005 warnings, each once."""
-    found = re.findall(r"^(.+?)\((\d+),\d+\): warning IDE0005\b", stdout, re.M)
-    return sorted({(platform.relative_path(os.path.join(repo, path), repo), int(line)) for path, line in found})
+    found = set()
+    sources = {}
+    locations = re.findall(r"^(.+?)\((\d+),(\d+)(?:,(\d+),(\d+))?\): warning IDE0005\b", stdout, re.M)
+    for path, start, column, end, end_column in locations:
+        path = platform.relative_path(os.path.join(repo, path), repo)
+        if own is not None and path not in own:
+            continue
+        start, end = int(start), int(end or start)
+        if start == end:
+            found.add((path, start))
+            continue
+        if path not in sources:
+            raw = read(os.path.join(repo, path))
+            sources[path] = split_lines(raw.decode("utf-8-sig", errors="replace")) if raw is not None else []
+        if end > len(sources[path]):
+            continue
+        # Roslyn groups adjacent unused directives into one span, including the trivia between them.
+        block_comment = False
+        for number, (line, _) in enumerate(sources[path][start - 1:end], start):
+            stripped = line.strip()
+            if block_comment or stripped.startswith("/*"):
+                comment = stripped if block_comment else stripped[2:]
+                _, close, rest = comment.partition("*/")
+                if rest.strip():
+                    break
+                block_comment = not close
+                continue
+            if not stripped or stripped.startswith("//"):
+                continue
+            if "/" in line or not USING_LINE.fullmatch(line):
+                break
+            if number == start and int(column) > len(line) - len(line.lstrip()) + 1:
+                break
+            if number == end and int(end_column) <= len(line.rstrip().encode("utf-16-le")) // 2:
+                break
+            found.add((path, number))
+    return sorted(found)
 
 
 def drop_lines(text, numbers):
     """text without the 1-based lines given, each of which must be a single using directive, alone on it (one
     of two on a line takes the other with it) — or None."""
     lines = split_lines(text)
-    if any(number > len(lines) or not re.fullmatch(r"\s*(global\s+)?using\s[^{};]*;\s*", lines[number - 1][0])
+    if any(number > len(lines) or not USING_LINE.fullmatch(lines[number - 1][0])
            for number in numbers):
         return None
     return "".join(line + end for index, (line, end) in enumerate(lines, 1) if index not in numbers)
