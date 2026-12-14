@@ -62,7 +62,7 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
         for answer in ("n", "N", "\r", "\n"):
             assert invoke("check", answer, expected=0)["cached"] and source.read_text() == original
         for stdin, stdout, ci in ((False, True, ""), (True, False, ""), (True, True, "true")):
-            with contextlib.redirect_stdout(io.StringIO()) as out, \
+            with patch.dict(asm, LIVE=None, CHECK_SUMMARY=None), contextlib.redirect_stdout(io.StringIO()) as out, \
                     patch.object(sys.stdin, "isatty", return_value=stdin), patch.object(out, "isatty", return_value=stdout), \
                     patch.dict(os.environ, CI=ci), patch("kit_preview._read_key") as prompt:
                 assert asm["cli"](["check", "--base", "base"]) == 1
