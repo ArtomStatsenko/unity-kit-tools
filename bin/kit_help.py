@@ -141,6 +141,7 @@ BEFORE YOU RUN
   Run from the Unity project root; compiler flags come from an imported template.
   normalize-refs previews by default and needs no Unity/compiler; --apply writes.
   check, refs, usings and normalize-refs offer to apply a terminal preview. Enter declines.
+  check exits 0 when you decline with n or Enter.
   ! fix and --apply edit source files.
   check/fix compare Editor and Player DLLs before removing references in asm with #if.
   ! check/fix warn, without blocking, on asm they cannot compile.
@@ -208,7 +209,9 @@ EXIT CODES
 TOPICS = {
     'kit-asm': {
         'check': ('[--base REF] [--details] [--json]', 'Report unnecessary usings and unused/missing references.',
-                  '--base REF  Comparison base (or KIT_BASE).\nIn a terminal, confirm [y/N] to apply findings. --json and redirected I/O only report.\nExit 0 clean or fixed; 1 outstanding findings / usage.'),
+                  '--base REF  Comparison base (or KIT_BASE).\nIn a terminal, press y to apply fixes or n or Enter to decline. Other keys repeat the prompt.\n'
+                  'Exit 0 when clean, fixed, or explicitly declined in a terminal.\n'
+                  'Exit 1 for non-interactive findings, closed input during confirmation, or usage errors.'),
         'fix': ('[--base REF] [--details] [--json]', 'Remove unnecessary usings, then references freed by those removals.',
                 '--base REF  Comparison base (or KIT_BASE).\n! Edits source files; verification failures restore affected edits.\nReferences in asm with #if require byte-identical Editor and Player builds.\nUncompilable asm are warned about.\nExit 0 completed; 1 skipped / unverified / unapplied edits or usage.'),
         'compile': ('[--base REF] [--json]', 'Compile branch-touched asm and their dependents.',

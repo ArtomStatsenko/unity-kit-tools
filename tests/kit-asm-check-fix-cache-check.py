@@ -59,7 +59,14 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
         assert not invoke("check", expected=1)["cached"]
         assert "Check result · remove 1 import ·" in invoke.text and "0 refs" not in invoke.text
         assert invoke("check", "", expected=1)["cached"] and source.read_text() == original
-        assert invoke("check", "n", expected=1)["cached"] and source.read_text() == original
+        for answer in ("n", "N", "\r", "\n"):
+            assert invoke("check", answer, expected=0)["cached"] and source.read_text() == original
+        for stdin, stdout, ci in ((False, True, ""), (True, False, ""), (True, True, "true")):
+            with contextlib.redirect_stdout(io.StringIO()) as out, \
+                    patch.object(sys.stdin, "isatty", return_value=stdin), patch.object(out, "isatty", return_value=stdout), \
+                    patch.dict(os.environ, CI=ci), patch("kit_preview._read_key") as prompt:
+                assert asm["cli"](["check", "--base", "base"]) == 1
+                assert not prompt.called and source.read_text() == original
         assert invoke("fix")["verified"] and source.read_text() == "class A {}\n"
         assert scans.call_count == 1 and [call.args[2] for call in refs.call_args_list] == [["A", "B"], ["A"]]
         assert not invoke("check")["cached"]  # the applied edit invalidated the old plan
@@ -105,7 +112,7 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
 
         refs.return_value = ({}, {}, {})
         source.write_text(original)
-        for answer, expected, verdict in (("n", 1, "remove 1 import"), ("y", 0, "1 file changed and verified")):
+        for answer, expected, verdict in (("n", 0, "! remove 1 import"), ("y", 0, "1 file changed and verified")):
             with patch.dict(asm, CHECK_SUMMARY=None), contextlib.redirect_stdout(io.StringIO()) as out, \
                     patch.object(sys.stdin, "isatty", return_value=True), patch.object(out, "isatty", return_value=True), \
                     patch.dict(os.environ, CI="", NO_COLOR=""), patch("kit_preview._read_key", return_value=answer):

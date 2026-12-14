@@ -86,7 +86,7 @@ REPORT = None  # where say() prints: stdout, or stderr when --list owns stdout
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import kit_platform as platform
 import kit_help
-from kit_preview import confirm
+from kit_preview import confirm, read_confirmation
 from kit_progress import phase_line, result_lines, total_line, JsonProgress, LiveProgress, styled, supports_live_output
 
 
@@ -2415,9 +2415,13 @@ def check(apply, base=None, interactive=False, details=False):
             sys.exit(0)
         if editable and interactive:
             print("Removing imports may free references.")
-        if not interactive or not confirm("Apply fixes?"):
+        answer = read_confirmation("Apply fixes?") if interactive else None
+        if answer is not True:
             print("fix: kit-asm fix")
-            sys.exit(1)
+            if answer is False and CHECK_SUMMARY:
+                findings = CHECK_SUMMARY.result.removeprefix("✗ ")
+                CHECK_SUMMARY.result = f"! {findings} · fixes declined"
+            sys.exit(0 if answer is False else 1)
         if CHECK_SUMMARY:
             CHECK_SUMMARY.result = None
         checked_base = LAST_BASE

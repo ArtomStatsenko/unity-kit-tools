@@ -19,8 +19,8 @@ def _read_key(prompt, *, arrows=False):
         key = msvcrt.getwch()
         if key in ("\x00", "\xe0"):
             scan = msvcrt.getwch()
-            key = {"H": "up", "P": "down"}.get(scan, "unknown") if arrows else ""
-        return "" if not arrows and discard_pending_input() else key
+            key = {"H": "up", "P": "down"}.get(scan, "unknown") if arrows else "unknown"
+        return "unknown" if not arrows and discard_pending_input() else key
 
     import select
     import termios
@@ -40,14 +40,25 @@ def _read_key(prompt, *, arrows=False):
                     break
                 sequence += os.read(fd, 1)
             return {b"[A": "up", b"[B": "down", b"OA": "up", b"OB": "down"}.get(sequence, "unknown")
-        if not arrows and select.select([fd], [], [], 0)[0]:
-            return ""
+        if key and not arrows and select.select([fd], [], [], 0)[0]:
+            return "unknown"
         return key.decode("ascii", "replace")
     finally:
         termios.tcsetattr(fd, when, original)
 
 
+def read_confirmation(question):
+    """Return True for yes, False for an explicit no, and None when input closes."""
+    while True:
+        key = _read_key(f"{question} [y/N] ")
+        print(key if key in ("y", "Y", "n", "N") else "")
+        if key in ("y", "Y"):
+            return True
+        if key in ("n", "N", "\r", "\n"):
+            return False
+        if key in ("", "\x04", "\x1a"):
+            return None
+
+
 def confirm(question):
-    key = _read_key(f"{question} [y/N] ")
-    print(key if key in ("y", "Y", "n", "N") else "")
-    return key in ("y", "Y")
+    return read_confirmation(question) is True
