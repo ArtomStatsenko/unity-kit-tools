@@ -71,10 +71,10 @@ namespace Fallback {
 
     compared = []
     signature = asm["compile_signature"]
-    def track_comparison(name, parts, directory):
+    def track_comparison(name, parts, directory, **kwargs):
         trial = next(Path(p) for p in parts[1] if Path(p).name == "Test.cs")
         compared.append(trial.read_text())
-        return signature(name, parts, directory)
+        return signature(name, parts, directory, **kwargs)
     asm["compile_signature"] = track_comparison
     asm["restore_edits"]()
     plan = asm["plan_remaining_usings"]({name: {"dir": "Assets"}}, [name], [source.as_posix()], {}, first_pass)
@@ -122,7 +122,9 @@ namespace Mixed {
     assert source.read_text() == conditional.replace("    using System.Linq;\n", "")
     asm["restore_edits"]()
     # The same unqualified name resolves through an import only in the Player.
-    source.write_text("using Fallback;\nnamespace Game { internal class App { public Marker Get() => new Marker(); } }\n")
+    source.write_text("using Fallback;\nnamespace Game {\n"
+                      '/// <summary><see cref="MissingDocType"/></summary>\n'
+                      "public class App { public Marker Get() => new Marker(); }\n}\n")
     Path("Assets/Extensions.cs").write_text("namespace Fallback { public class Marker {} }\n"
                                            "#if UNITY_EDITOR\nnamespace Game { public class Marker {} }\n#endif\n")
     info = {name: {"dir": "Assets"}}
@@ -131,8 +133,10 @@ namespace Mixed {
     assert not asm["plan_remaining_usings"](info, [name], [path], {}, {})
     player = Path("Library/Bee/artifacts/100P.dag/Fixture.rsp")
     player.parent.mkdir(parents=True)
-    player.write_text("\n".join([*flags[:-1], '-define:UNITY_STANDALONE', *(f'"{f}"' for f in files)]))
-    assert asm["compile_signature"](name, asm["profile_parts"](str(player), name)[:2], root)
+    player.write_text("\n".join([*flags[:-1], "-define:UNITY_STANDALONE", "-warnaserror+", *(f'"{f}"' for f in files)]))
+    signature_with_docs = asm["compile_signature"](name, asm["profile_parts"](str(player), name)[:2], root)
+    assert signature_with_docs and all(any(f"warning {code}" in line for line in signature_with_docs[2])
+                                       for code in ("CS1591", "CS1574"))
     assert not asm["plan_remaining_usings"](info, [name], [path], {}, {})
     source.write_text("using System.Text;\n" + source.read_text())
     assert asm["plan_remaining_usings"](info, [name], [path], {}, {}) == {name: [(path, 1, "using System.Text;")]}

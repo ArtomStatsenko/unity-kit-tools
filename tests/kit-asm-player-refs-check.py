@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import runpy
 import shutil
+import subprocess
 import tempfile
 from unittest.mock import patch
 
@@ -63,7 +64,8 @@ public class Subject {
             shutil.copyfile(lib + ".dll", ref)
             references.append(f'-r:"{ref.as_posix()}"')
         rsp = directory / (name + ".rsp")
-        rsp.write_text("\n".join([*flags, f"-define:{define}", *references, f'"{source.as_posix()}"']))
+        rsp.write_text("\n".join([*flags, "  # Unity copied this comment from csc.rsp",
+                                  f"-define:{define}", *references, f'"{source.as_posix()}"']))
         return rsp
 
     profile(editor, "UNITY_EDITOR")
@@ -73,10 +75,29 @@ public class Subject {
     key = asm["input_snapshot"]([name], profiles=True)
     web = profile(dags / "300P.dag", "UNITY_WEBGL")
     assert asm["input_snapshot"]([name], profiles=True) != key
+    secondary = web.with_suffix(".rsp2")
+    secondary.write_text("# Unity reserved this file for extra arguments\n")
     # The fallback overload still compiles if Specific disappears. Only the Player DLL changes.
     parts = asm["profile_parts"](str(web), name)
     without_specific = [line for line in parts[0] if parts[2].get(line) != "Specific"]
     assert asm["compile_run"](name, parts=(without_specific, parts[1]))[0]
+    secondary.write_text("-define:EXTRA_ARGUMENT\n")
+    assert asm["profile_parts"](str(web), name) is None
+    secondary.unlink()
+
+    # An absent HDRP package contributes no reference; a missing installed or ordinary dependency still fails.
+    subprocess.run(["git", "init", "-q"], check=True)
+    Path("Packages").mkdir()
+    for file in ("manifest.json", "packages-lock.json"):
+        Path("Packages", file).write_text('{"dependencies": {}}')
+    with patch.dict(asm["DEPS"], {name: {*libs, "Unity.RenderPipelines.HighDefinition.Runtime"}}):
+        assert asm["profile_parts"](str(web), name)
+        Path("Packages/packages-lock.json").write_text(
+            '{"dependencies": {"com.unity.render-pipelines.high-definition": {"version": "17.0.0"}}}')
+        assert asm["profile_parts"](str(web), name) is None
+    with patch.dict(asm["DEPS"], {name: {*libs, "MissingRequired"}}):
+        assert asm["profile_parts"](str(web), name) is None
+
     with patch.dict(asm, setup=lambda: None, load=lambda: (info, {}),
                     branch_changes=lambda _: ([str(source)], "test base"), touched=lambda *_: ([name], {str(source)}),
                     sdk_roslyn=lambda: (version, csc, []), unity_version=lambda: "fixture", template_note=lambda: "",

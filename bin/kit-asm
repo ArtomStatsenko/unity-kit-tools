@@ -76,6 +76,8 @@ ASMREF_DIRS = {}  # load(): {an assembly's directory: the folders .asmref files 
 CSC_VERSIONS, VERSION_LOCK = {}, threading.Lock()
 # The Library/Bee references Unity puts in an assembly's rsp beyond its .asmdef's, measured over every rsp of ours
 AUTO_REFS = {"UnityEngine.UI", "UnityEditor.UI", "UnityEngine.TestRunner", "UnityEditor.TestRunner"}
+HDRP_RUNTIME = "Unity.RenderPipelines.HighDefinition.Runtime"
+HDRP_PACKAGE = "com.unity.render-pipelines.high-definition"
 BEE_REF = re.compile(r'^-r:"(?:[^"]*/)?Library/Bee/artifacts/[^/"]+\.dag/([^/"]+)\.ref\.dll"$')
 UNITY_DLL = re.compile(r'^-r:"[^"]*(?:/Unity\.app/Contents/|/Editor/Data/)[^"]*\.dll"$', re.I)  # the install's: engine modules, editor, .NET shims
 JSON_RESULT = {}
@@ -1182,18 +1184,40 @@ def profile_input(line):
     return match[1] if match else None
 
 
+def profile_lines(raw):
+    return (line for line in raw.decode("utf-8-sig", "replace").replace("\\", "/").splitlines()
+            if line.strip() and not line.lstrip().startswith("#"))
+
+
+def hdrp_reference_is_optional():
+    # Shapes declares HDRP even in projects using URP alone. Require evidence that HDRP is absent.
+    if HDRP_RUNTIME in OURS or any(name == HDRP_RUNTIME for _, name, _ in foreign_asmdefs()):
+        return False
+    artifacts = Path(REPO) / "Library" / "Bee" / "artifacts"
+    if any(artifacts.glob(f"*.dag/{HDRP_RUNTIME}.rsp")) or any(artifacts.glob(f"*.dag/{HDRP_RUNTIME}.ref.dll")):
+        return False
+    for filename in ("manifest.json", "packages-lock.json"):
+        try:
+            dependencies = json.loads((Path(REPO) / "Packages" / filename).read_bytes())["dependencies"]
+        except (OSError, ValueError, TypeError, KeyError):
+            return False
+        if not isinstance(dependencies, dict) or HDRP_PACKAGE in dependencies:
+            return False
+    return True
+
+
 def profile_parts(rsp, name, rebuilt=None):
     """Read Unity's own per-target inputs. Unknown flags or a stale assembly definition cannot prove an edit."""
     flags, sources, refs, defines = [], [], {}, set()
     if rebuilt is None:
         rebuilt = {}
-    if (read(rsp + "2") or b"").strip():
+    if any(profile_lines(read(rsp + "2") or b"")):
         return None
     raw = read(rsp)
     if not raw:
         return None
-    for line in raw.decode("utf-8-sig", "replace").replace("\\", "/").splitlines():
-        if not line or line.startswith(("-out:", "-refout:")):
+    for line in profile_lines(raw):
+        if line.startswith(("-out:", "-refout:")):
             continue
         if line.startswith('"') and line.endswith('.cs"'):
             sources.append(os.path.abspath(line[1:-1]))
@@ -1231,7 +1255,9 @@ def profile_parts(rsp, name, rebuilt=None):
         flags.append(line)
     if {os.path.normcase(os.path.realpath(s)) for s in sources} != {os.path.normcase(os.path.realpath(s)) for s in scripts(OURS[name])}:
         return None
-    if not DEPS[name] <= set(refs.values()) or set(refs.values()) - DEPS[name] - AUTO_REFS:
+    referenced = set(refs.values())
+    missing = DEPS[name] - referenced
+    if referenced - DEPS[name] - AUTO_REFS or (missing and (missing != {HDRP_RUNTIME} or not hdrp_reference_is_optional())):
         return None
     return flags, sources, refs, defines
 
@@ -1689,14 +1715,38 @@ def header_usings(lines):
             break
 
 
-def compile_signature(name, parts, directory):
+def normalized_diagnostics(stdout, removed):
+    """Map compiler locations in edited files back to the source before the removals."""
+    if removed:
+        @functools.cache
+        def source_key(path):
+            return os.path.normcase(os.path.realpath(path))
+
+        paths = {source_key(path): lines for path, lines in removed.items()}
+
+        def location(match):
+            path, line, column, end_line, end_column = match.groups()
+            key = source_key(os.path.join(BASE or os.curdir, path))
+            if key not in paths:
+                return match[0]
+            start = f"{original_line(key, int(line), paths)},{column}"
+            end = f",{original_line(key, int(end_line), paths)},{end_column}" if end_line else ""
+            return f"{path}({start}{end}): "
+
+        stdout = re.sub(r"^([^\n]+?)\((\d+),(\d+)(?:,(\d+),(\d+))?\): ", location, stdout, flags=re.M)
+    return sorted(stdout.splitlines())
+
+
+def compile_signature(name, parts, directory, removed=None):
     dll = os.path.join(directory, name + ".dll")
     xml = os.path.join(directory, name + ".xml")
-    ok, stdout = compile_run(name, parts=parts, output=dll, extra=["-deterministic+", "-debug-", f'-doc:"{xml}"'])
+    # Requesting XML exposes diagnostics that Unity's normal build never sees. Keep comparing them as warnings.
+    ok, stdout = compile_run(name, parts=parts, output=dll,
+                             extra=["-deterministic+", "-debug-", "-warnaserror-:CS1591,CS1574", f'-doc:"{xml}"'])
     if ok:
         binary, docs = file_sha(dll), file_sha(xml)
         if binary and docs:
-            return binary, docs, sorted(stdout.splitlines())
+            return binary, docs, normalized_diagnostics(stdout, removed)
 
 
 def required_usings_analyzer(directory):
@@ -1807,6 +1857,7 @@ def probe_usings(name, candidates, directory, analyzer):
     if not all(baselines):
         return []
     hits = []
+    removed = collections.defaultdict(set)
     for file, (path, lines, indices, copy, encoding, conditional) in enumerate(pending):
         for index in indices:
             if (file, index) in required or (conditional and (file, index) not in covered):
@@ -1815,9 +1866,11 @@ def probe_usings(name, candidates, directory, analyzer):
             lines[index] = "", ""
             with open(copy, "w", encoding=encoding, newline="") as stream:
                 stream.writelines(text + newline for text, newline in lines)
-            if all(compile_signature(name, profile, directory) == before for profile, before in zip(overlays, baselines)):
+            removed[copy].add(index + 1)
+            if all(compile_signature(name, profile, directory, removed=removed) == before for profile, before in zip(overlays, baselines)):
                 hits.append((path, index + 1, line.strip()))
             else:
+                removed[copy].remove(index + 1)
                 lines[index] = line, end
         # The next file must see exactly the accepted edits, even if the last trial failed.
         with open(copy, "w", encoding=encoding, newline="") as stream:
@@ -1891,7 +1944,7 @@ def apply_remaining_usings(plan):
             if any(not 1 <= i <= len(lines) or lines[i - 1][0].strip() != directive for i, directive in numbers.items()):
                 die(f"{path}: using directives changed, rerun check")
             write_edit(path, raw, "".join(text + end for i, (text, end) in enumerate(lines, 1) if i not in numbers))
-        if any(compile_signature(name, parts, directory) != before for parts, before in zip(profiles, baselines)):
+        if any(compile_signature(name, parts, directory, removed=by_file) != before for parts, before in zip(profiles, baselines)):
             die(f"{name}: compiled output or diagnostics changed · {plural(restore_edits(), 'file')} put back")
 
 
