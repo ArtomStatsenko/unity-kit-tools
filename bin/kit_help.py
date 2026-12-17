@@ -116,7 +116,7 @@ EXIT CODES
 CHECK THIS BRANCH
   check    [--base REF]     Unneeded usings; unused or missing references
   fix      [--base REF]     Remove unneeded usings, then freed references
-  compile  [--base REF]     Compile touched asm and their dependents
+  compile  [--base REF] [--strict]  Compile touched asm and their dependents
   normalize-refs  string|guid [--apply] [--base REF] [--json]
                            Normalize outgoing references in touched asmdefs
 
@@ -135,6 +135,7 @@ OPTIONS
   --only VALUE,…           refs/usings/engine/core: narrow the analysis
   --list                   usings: one path:line per unnecessary using
   --base REF               Branch base (or KIT_BASE, then branch.<name>.kitBase)
+  --strict                 compile: stop at the first reference build that fails
   ASM                      Exact asm name or unique dotted suffix
 
 BEFORE YOU RUN
@@ -214,8 +215,8 @@ TOPICS = {
                   'Exit 1 for non-interactive findings, closed input during confirmation, or usage errors.'),
         'fix': ('[--base REF] [--details] [--json]', 'Remove unnecessary usings, then references freed by those removals.',
                 '--base REF  Comparison base (or KIT_BASE).\n! Edits source files; verification failures restore affected edits.\nReferences in asm with #if require byte-identical Editor and Player builds.\nUncompilable asm are warned about.\nExit 0 completed; 1 skipped / unverified / unapplied edits or usage.'),
-        'compile': ('[--base REF] [--json]', 'Compile branch-touched asm and their dependents.',
-                    '--base REF  Comparison base (or KIT_BASE).\nRequires an imported compiler template. Unchanged reference builds are cached.\nExit 0 compiled or empty scope; 1 missing response file / usage; 2 compile errors.'),
+        'compile': ('[--base REF] [--strict] [--json]', 'Compile branch-touched asm and their dependents.',
+                    '--base REF  Comparison base (or KIT_BASE).\n--strict    Stop at the first reference build that fails, so no compile above it uses a stale template DLL; an asm with no script is no dependency, and a reference cycle stops before its layer.\nRequires an imported compiler template. Unchanged reference builds are cached.\nExit 0 compiled or empty scope; 1 missing response file / reference cycle / usage; 2 compile errors.'),
         'normalize-refs': ('string|guid [--base REF] [--apply] [--json]',
                            'Normalize outgoing references in branch-touched asmdefs.',
                            'string      Asm names, e.g. Company.Runtime.\nguid        GUID:<value> from the referenced asmdef.meta.\n--base REF  Comparison base (or KIT_BASE); includes uncommitted/untracked changes.\n--apply     Write immediately. An interactive preview offers confirmation [y/N].\nSelects owners of changed .cs, .asmdef/.meta and .asmref/.meta files, even without scripts.\nOnly asmdef references change; asmref files, DLL references and package caches stay intact.\nUnresolved/ambiguous references or missing target GUIDs fail before any write.\nPreserves ordering, formatting, BOM and line endings. No Unity/compiler needed.\nExit 0 previewed/normalized/already normalized; 1 usage, resolution or file error.'),

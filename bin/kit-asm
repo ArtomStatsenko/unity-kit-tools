@@ -4,10 +4,13 @@
 Your branch — what it changed since its base, untracked files too
   check    [--base REF]                       unneeded usings, unused or missing references · exit 1
   fix      [--base REF]                       remove them: usings, then the references that frees
-  compile  [--base REF]                       compile what it touched and ours above it · exit 2
+  compile  [--base REF] [--strict]            compile what it touched and ours above it · exit 2
                                               exit 1 if any asm has no rsp
                                               (an unchanged reference asm comes from
                                               ~/.cache/kit-asm/ref, kept two weeks)
+                                              --strict stops at the first reference build
+                                              it cannot make, before a stale template DLL
+                                              can stand in for it in the compiles above
   normalize-refs string|guid [--base REF] [--apply]
                                               normalize references in branch-touched asmdefs
                                               (preview by default; no compiler needed)
@@ -889,39 +892,80 @@ def prune_refs(days=14):
             pass  # another run took it first
 
 
-def assembly_closure(names):
+def assembly_closure(names, scripted=False):
+    """The named assemblies and every assembly of ours they reach. scripted: leave out one with no
+    script — Unity builds no DLL for it, so it is no dependency to build or descend into."""
     closure, stack = set(), list(names)
     while stack:
         name = stack.pop()
-        if name not in closure:
-            closure.add(name)
-            stack += DEPS.get(name, set()) & OURS.keys()
+        if name in closure or (scripted and not scripts(OURS[name])):
+            continue
+        closure.add(name)
+        stack += DEPS.get(name, set()) & OURS.keys()
     return closure
 
 
-def rebuild(names):
+def cycle_members(names):
+    """The assemblies of names that reach themselves through their references."""
+    found = set()
+    for start in names:
+        stack, visited = list(DEPS[start] & names), set()
+        while stack:
+            name = stack.pop()
+            if name == start:
+                found.add(start)
+                break
+            if name not in visited:
+                visited.add(name)
+                stack += DEPS[name] & names
+    return sorted(found)
+
+
+def rebuild(names, strict=False):
     """Compile ref-only, in dependency order, every assembly of ours the named ones reach, so their
-    references are this checkout's API, not the template's. One that fails leaves its template ref.dll."""
-    closure = assembly_closure(names)
+    references are this checkout's API, not the template's. One that fails leaves its template ref.dll.
+    strict: stop at the first level that does not build, so no compile above it reads that template
+    DLL. Returns (failed, no_response, cycle, blocked, errors) then, None otherwise."""
+    closure = assembly_closure(names, scripted=strict)
     stage("Build ref DLLs", 0, len(closure))
     os.makedirs(f"{TMP}/ref", exist_ok=True)
     prune_refs()
-    started, done, failed, new = time.time(), set(), [], []
+    started, done, failed, new, cycle, blocked, outputs = time.time(), set(), [], [], [], [], []
     with cf.ThreadPoolExecutor(JOBS) as pool:
         while len(done) < len(closure):
-            # an asmdef cycle (Unity refuses it) would leave no level: build the rest as it is
-            level = sorted(name for name in closure - done if DEPS[name] & closure <= done) or sorted(closure - done)
-            for name, (ok, _) in zip(level, pool.map(lambda name: compile_run(name, refonly=True), level)):
+            level = sorted(name for name in closure - done if DEPS[name] & closure <= done)
+            if not level:
+                # an asmdef cycle (Unity refuses it) leaves no level: build the rest as it is, or stop
+                if strict:
+                    cycle = cycle_members(closure - done)
+                    blocked = sorted(closure - done - set(cycle))
+                    break
+                level = sorted(closure - done)
+            for name, (ok, stdout) in zip(level, pool.map(lambda name: compile_run(name, refonly=True), level)):
                 if ok:
                     FRESH.setdefault(name, f"{TMP}/ref/{name}.dll")
                 else:
                     (new if ok is None else failed).append(name)
+                    if strict and ok is False:
+                        outputs.append(stdout)
                 done.add(name)
                 stage("Build ref DLLs", len(done), len(closure))
+            if strict and (failed or new):
+                blocked = sorted(closure - done)
+                break
     stage(None)
-    phase_result("!" if failed or new else "✓", "Build ref DLLs", f"{len(closure.intersection(FRESH))} ready"
-        + (f" · {len(new)} new, no rsp: {', '.join(map(short, new))}" if new else "")
-        + (f" · {len(failed)} failed (using template DLLs)" if failed else ""), started)
+    outcome = f"{len(closure.intersection(FRESH))} ready"
+    if new:
+        outcome += f" · {len(new)} new, no rsp: {', '.join(map(short, new))}"
+    if failed:
+        outcome += f" · {len(failed)} failed" + ("" if strict else " (using template DLLs)")
+    if cycle:
+        outcome += f" · {len(cycle)} in a reference cycle: {', '.join(map(short, cycle))}"
+    if blocked:
+        outcome += f" · {len(blocked)} not built"
+    phase_result("✗" if strict and failed else "!" if failed or new or cycle else "✓",
+                 "Build ref DLLs", outcome, started)
+    return (failed, new, cycle, blocked, located_errors(outputs)) if strict else None
 
 
 def template_note():
@@ -2475,8 +2519,10 @@ def dependents(names):
     return sorted(users)
 
 
-def compile_branch(base=None):
-    """Compile in full what the branch could break: its assemblies and everything of ours above them."""
+def compile_branch(base=None, strict=False):
+    """Compile in full what the branch could break: its assemblies and everything of ours above them.
+    strict: stop when a reference build fails or the graph has a cycle, rather than compile on a
+    template DLL in place of the assembly that did not build."""
     setup()
     info, _ = load()
     changed, base_note = branch_changes(base)
@@ -2487,7 +2533,27 @@ def compile_branch(base=None):
         say(f"✓ compile · {base_note} · no affected scripts · {fmt(time.time() - T0)}")
         return
     say(f"{base_note} · {len(targets)} touched · {len(users)} to compile" + template_note())
-    rebuild(users)
+    rebuilt = rebuild(users, strict=strict)
+    if strict and (rebuilt[0] or rebuilt[1] or rebuilt[2]):
+        failed, new, cycle, blocked, errors = rebuilt
+        status = "failed" if failed else "incomplete"
+        JSON_RESULT.update(base=LAST_BASE, status=status, assemblies=users, compiled=[], failed=failed,
+                           no_response=new, cycle=cycle, blocked=blocked, errors=errors)
+        outcome = []
+        if failed:
+            outcome.append(f"{len(failed)} failed: {', '.join(map(short, failed))}")
+        if new:
+            outcome.append(f"{len(new)} new, no rsp: {', '.join(map(short, new))}")
+        if cycle:
+            outcome.append(f"{len(cycle)} in a reference cycle: {', '.join(map(short, cycle))}")
+        if blocked:
+            outcome.append(f"{len(blocked)} not built: {', '.join(map(short, blocked))}")
+        say(f"{'✗' if failed else '!'} compile · strict · {' · '.join(outcome)} · {fmt(time.time() - T0)}")
+        for error in errors[:40]:
+            print(error)
+        if len(errors) > 40:
+            print(f"· {len(errors) - 40} more errors")
+        sys.exit(2 if failed else 1)
     with cf.ThreadPoolExecutor(JOBS) as pool:
         results = run_all(pool, compile_run, users, "compile", lambda result: result[0] is False, "failed", hit_marker="✗")
     failed = [name for name, (ok, _) in zip(users, results) if ok is False]
@@ -2511,7 +2577,7 @@ def help_text(color):
 
 def main(argv):
     allowed = {"refs": {"--apply"}, "usings": {"--apply", "--list"}, "engine": set(), "core": set(), "reset": set(),
-               "check": {"--details"}, "fix": {"--details"}, "compile": set(), "normalize-refs": {"--apply", "--json"}}
+               "check": {"--details"}, "fix": {"--details"}, "compile": {"--strict"}, "normalize-refs": {"--apply", "--json"}}
     for flags in allowed.values():
         flags.add("--json")
     command, rest = (argv[0] if argv else ""), argv[1:]
@@ -2580,7 +2646,7 @@ def run(command, flags, names, only, base):
     elif command in ("check", "fix"):
         check(command == "fix", base, interactive, "--details" in flags)
     elif command == "compile":
-        compile_branch(base)
+        compile_branch(base, "--strict" in flags)
     elif command == "normalize-refs":
         try:
             normalize_refs(names[0], "--apply" in flags, base, "--json" in flags, interactive)

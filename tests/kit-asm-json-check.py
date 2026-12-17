@@ -56,7 +56,7 @@ with tempfile.TemporaryDirectory() as tmp:
     asm.template_note = lambda: ''
     asm.input_snapshot = lambda names, **kwargs: {}
     asm.read_cache = lambda: {}
-    asm.rebuild = lambda names: None
+    asm.rebuild = lambda names, strict=False: None
     asm.scan_usings = lambda *args: ([('A', source, 1)], {})
     asm.scan = lambda *args: ({}, {}, {})
     asm.missing_refs = lambda *args: {}
