@@ -73,6 +73,8 @@ Clean tracked source-file modification times may be normalized to their last com
 
 Assembly edits are compiled for verification and unverified edits are restored, but compilation cannot prove runtime correctness or project-specific conventions.
 
+A reference build in `kit-asm compile` that fails leaves that assembly's template DLL in place, so a dependent compile can succeed against stale code. `compile --strict` stops instead. Its exit code describes what it observed: 2 for a compiler failure, 1 for a missing response file or reference cycle. Because it stops before the full compiles, strict does not establish that the affected assemblies compile; it only refuses to read a template DLL in place of a reference build that failed.
+
 `kit-asm normalize-refs string|guid --apply` changes reference representation after validating target identity, without compiling. It only edits outgoing references in branch-touched `.asmdef` files. Package references require the corresponding package cache to be available; ambiguous names/GUIDs or unresolved references fail before writing. Assemblies without a `.meta` GUID cannot be referenced in `guid` form. `.asmref` links and DLL references are not converted.
 
 ## Resource limits and stopping
