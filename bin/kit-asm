@@ -4,13 +4,11 @@
 Your branch — what it changed since its base, untracked files too
   check    [--base REF]                       unneeded usings, unused or missing references · exit 1
   fix      [--base REF]                       remove them: usings, then the references that frees
-  compile  [--base REF] [--strict]            compile what it touched and ours above it · exit 2
-                                              exit 1 if any asm has no rsp
+  compile  [--base REF]                       compile touched asm and their dependents
+                                              stop if a reference build fails · exit 2
+                                              exit 1 for a missing rsp or reference cycle
                                               (an unchanged reference asm comes from
                                               ~/.cache/kit-asm/ref, kept two weeks)
-                                              --strict stops at the first reference build
-                                              it cannot make, before a stale template DLL
-                                              can stand in for it in the compiles above
   normalize-refs string|guid [--base REF] [--apply]
                                               normalize references in branch-touched asmdefs
                                               (preview by default; no compiler needed)
@@ -2519,10 +2517,8 @@ def dependents(names):
     return sorted(users)
 
 
-def compile_branch(base=None, strict=False):
-    """Compile in full what the branch could break: its assemblies and everything of ours above them.
-    strict: stop when a reference build fails or the graph has a cycle, rather than compile on a
-    template DLL in place of the assembly that did not build."""
+def compile_branch(base=None):
+    """Compile touched assemblies and their dependents only after all project references build."""
     setup()
     info, _ = load()
     changed, base_note = branch_changes(base)
@@ -2533,9 +2529,8 @@ def compile_branch(base=None, strict=False):
         say(f"✓ compile · {base_note} · no affected scripts · {fmt(time.time() - T0)}")
         return
     say(f"{base_note} · {len(targets)} touched · {len(users)} to compile" + template_note())
-    rebuilt = rebuild(users, strict=strict)
-    if strict and (rebuilt[0] or rebuilt[1] or rebuilt[2]):
-        failed, new, cycle, blocked, errors = rebuilt
+    failed, new, cycle, blocked, errors = rebuild(users, strict=True)
+    if failed or new or cycle:
         status = "failed" if failed else "incomplete"
         JSON_RESULT.update(base=LAST_BASE, status=status, assemblies=users, compiled=[], failed=failed,
                            no_response=new, cycle=cycle, blocked=blocked, errors=errors)
@@ -2548,7 +2543,7 @@ def compile_branch(base=None, strict=False):
             outcome.append(f"{len(cycle)} in a reference cycle: {', '.join(map(short, cycle))}")
         if blocked:
             outcome.append(f"{len(blocked)} not built: {', '.join(map(short, blocked))}")
-        say(f"{'✗' if failed else '!'} compile · strict · {' · '.join(outcome)} · {fmt(time.time() - T0)}")
+        say(f"{'✗' if failed else '!'} compile · {' · '.join(outcome)} · {fmt(time.time() - T0)}")
         for error in errors[:40]:
             print(error)
         if len(errors) > 40:
@@ -2577,7 +2572,7 @@ def help_text(color):
 
 def main(argv):
     allowed = {"refs": {"--apply"}, "usings": {"--apply", "--list"}, "engine": set(), "core": set(), "reset": set(),
-               "check": {"--details"}, "fix": {"--details"}, "compile": {"--strict"}, "normalize-refs": {"--apply", "--json"}}
+               "check": {"--details"}, "fix": {"--details"}, "compile": set(), "normalize-refs": {"--apply", "--json"}}
     for flags in allowed.values():
         flags.add("--json")
     command, rest = (argv[0] if argv else ""), argv[1:]
@@ -2646,7 +2641,7 @@ def run(command, flags, names, only, base):
     elif command in ("check", "fix"):
         check(command == "fix", base, interactive, "--details" in flags)
     elif command == "compile":
-        compile_branch(base, "--strict" in flags)
+        compile_branch(base)
     elif command == "normalize-refs":
         try:
             normalize_refs(names[0], "--apply" in flags, base, "--json" in flags, interactive)

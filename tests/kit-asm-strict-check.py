@@ -89,24 +89,11 @@ with tempfile.TemporaryDirectory() as root:
     calls = []
     asm.compile_run = compiler(chain_outcome, calls)
     code, text, payload = invoke("compile")
-    check("default exit code keeps the stale fallback", code, 0)
-    check("default status stays passed", payload["status"], "passed")
-    check("default compiles the dependents above the failed reference", payload["compiled"], ["Mid", "Top"])
-    check("default reports no failed compile", payload["failed"], [])
-    with contextlib.redirect_stdout(io.StringIO()):
-        check("default rebuild returns no strict report", asm.rebuild(["Top"]), None)
-
-with tempfile.TemporaryDirectory() as root:
-    install(root, CHAIN)
-    targets(["Mid", "Top"])
-    calls = []
-    asm.compile_run = compiler(chain_outcome, calls)
-    code, text, payload = invoke("compile", "--strict")
     check("strict exit code is a compiler failure", code, 2)
     check("strict status is failed", payload["status"], "failed")
     check("strict names the failed reference build", payload["failed"], ["Base"])
     check("strict claims no compiled assembly", payload["compiled"], [])
-    check("strict names the assemblies it did not build", payload["blocked"], ["Mid", "Top"])
+    check("strict names the assemblies it did not build", payload.get("blocked"), ["Mid", "Top"])
     check("strict never compiles above the failure", calls, ["Base"])
     check("strict carries the compiler diagnostics", payload["errors"], [BROKEN])
     check("strict human text has the diagnostics", BROKEN in text, True)
@@ -120,22 +107,22 @@ with tempfile.TemporaryDirectory() as root:
     targets(["Mid", "Top"])
     calls = []
     asm.compile_run = compiler(chain_outcome, calls)
-    code, text, payload = invoke("compile", "--strict")
+    code, text, payload = invoke("compile")
     check("strict builds the rest of the failed level", "Side" in calls, True)
     check("strict keeps the sibling's reference build", "Side" in asm.FRESH, True)
     check("strict stops the level above", "Mid" in calls, False)
-    check("strict names the blocked level", payload["blocked"], ["Mid", "Top"])
+    check("strict names the blocked level", payload.get("blocked"), ["Mid", "Top"])
 
 with tempfile.TemporaryDirectory() as root:
     install(root, CHAIN)
     targets(["Mid", "Top"])
     calls = []
     asm.compile_run = compiler(lambda name, refonly: (None, "") if name == "Base" else (True, ""), calls)
-    code, text, payload = invoke("compile", "--strict")
+    code, text, payload = invoke("compile")
     check("a missing rsp is an incomplete run", code, 1)
     check("a missing rsp status is incomplete", payload["status"], "incomplete")
     check("a missing rsp is named", payload["no_response"], ["Base"])
-    check("a missing rsp blocks its dependents", payload["blocked"], ["Mid", "Top"])
+    check("a missing rsp blocks its dependents", payload.get("blocked"), ["Mid", "Top"])
     check("a missing rsp compiles nothing above it", calls, ["Base"])
 
 with tempfile.TemporaryDirectory() as root:
@@ -143,12 +130,12 @@ with tempfile.TemporaryDirectory() as root:
     targets(["C"])
     calls = []
     asm.compile_run = compiler(lambda name, refonly: (True, ""), calls)
-    code, text, payload = invoke("compile", "--strict")
+    code, text, payload = invoke("compile")
     check("a cycle is an incomplete run", code, 1)
     check("a cycle status is incomplete", payload["status"], "incomplete")
     check("a cycle compiles no member", calls, [])
-    check("a cycle names its members", payload["cycle"], ["A", "B"])
-    check("a cycle does not name its dependents as members", payload["blocked"], ["C"])
+    check("a cycle names its members", payload.get("cycle"), ["A", "B"])
+    check("a cycle does not name its dependents as members", payload.get("blocked"), ["C"])
     check("a cycle reports nothing compiled", payload["compiled"], [])
 
 with tempfile.TemporaryDirectory() as root:
@@ -167,7 +154,7 @@ with tempfile.TemporaryDirectory() as root:
     targets(["Mid", "Top"])
     calls = []
     asm.compile_run = compiler(lambda name, refonly: (True, ""), calls)
-    code, text, payload = invoke("compile", "--strict")
+    code, text, payload = invoke("compile")
     check("strict success exits 0", code, 0)
     check("strict success status is passed", payload["status"], "passed")
     check("strict success compiles every affected assembly", payload["compiled"], ["Mid", "Top"])
@@ -181,7 +168,7 @@ with tempfile.TemporaryDirectory() as root:
     asm.touched = lambda changed, info: ([], [])
     calls = []
     asm.compile_run = compiler(lambda name, refonly: (True, ""), calls)
-    code, text, payload = invoke("compile", "--strict")
+    code, text, payload = invoke("compile")
     check("empty scope exits 0", code, 0)
     check("empty scope status is empty", payload["status"], "empty")
     check("empty scope compiles nothing", calls, [])
@@ -221,25 +208,13 @@ with tempfile.TemporaryDirectory() as root:
         setattr(asm, key, value)
     asm.subprocess.run = saved_run
 
-with tempfile.TemporaryDirectory() as root:
-    install(root, CHAIN)
-    targets(["Mid", "Top"])
-    asm.compile_run = compiler(chain_outcome, [])
-    try:
-        asm.main(["check", "--strict"])
-    except SystemExit as stop:
-        check("strict is compile only", "unknown flag for check: --strict" in str(stop.code), True)
-    else:
-        fails.append("strict accepted for check")
-
 help_text = asm.kit_help.render("kit-asm", ["compile"], color=False)
-check("compile help documents strict", "--strict" in help_text, True)
+check("compile help explains reference failures", "reference build" in help_text, True)
 root_help = asm.kit_help.render("kit-asm", color=False)
-check("root help lists strict on compile", "compile  [--base REF] [--strict]" in root_help, True)
 check("root help keeps its width", max(map(len, root_help.splitlines())) <= 100, True)
 capabilities = asm.kit_help.capabilities("kit-asm")
-check("capabilities expose the strict usage", "--strict" in capabilities["actions"]["compile"]["usage"], True)
-check("capabilities expose the strict machine output", any("--strict" in item for item in capabilities["machine_output"]), True)
+check("compile usage", capabilities["actions"]["compile"]["usage"], "kit-asm compile [--base REF] [--json]")
+check("compile machine output", "compile [--base REF] --json" in capabilities["machine_output"], True)
 
 if fails:
     raise SystemExit("\n".join(f"✗ {failure}" for failure in fails))

@@ -69,8 +69,7 @@ case $tool in
       shift words; (( CURRENT-- ))
       options=("${json[@]}")
       case $action in
-        check|fix|compile) options+=("$base")
-          [[ $action == compile && $usage == *--strict* ]] && options+=('--strict[stop at a failed reference build]');;
+        check|fix|compile) options+=("$base");;
         normalize-refs) options+=("$base" '--apply[write changes]'); args=('1:reference format:(string guid)');;
         refs|core) options+=('--only=[limit to asm]:asm:_sequence _kit_assemblies'); args=("$asm")
           [[ $action == refs ]] && options+=('--apply[apply verified changes]');;
