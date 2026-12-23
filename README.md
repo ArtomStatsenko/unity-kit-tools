@@ -27,18 +27,21 @@ Test runs need the Unity Editor version in `ProjectSettings/ProjectVersion.txt` 
 
 | Command | Use it to |
 | --- | --- |
+| `kit-test quick` | Quickly check changed test fixtures and fixtures that use changed types or their descendants. |
+| `kit-test` | Check the branch across transitive assembly dependencies and asset changes. |
 | `kit-test affected` | Run changed EditMode test assemblies and their direct dependents. |
 | `kit-unity PlayMode --all` | Run PlayMode tests in a separate project mirror. |
 | `kit-asm check` | Find unused assembly references and `using` directives in branch-affected code. |
 | `kit-wait` | Wait for a compile result from the open Editor. |
-| `kit-csproj` | Sync existing `.csproj` compile lists with files on disk. |
+| `kit-csproj` | Sync sources and local assembly references in existing Unity `.csproj` files. |
 | `kit-sub` | Replace exact text matches after validating the requested changes. |
 
 Use `-h` for focused help and `--help-all` for the full command reference. Help runs without a Unity project. Set `NO_COLOR=1` for plain terminal output.
 
 ## Test workflows
 
-- **Preview and run branch tests.** `kit-test --plan` shows the planned routes. `kit-test` runs the branch's affected EditMode tests, using .NET for eligible fixtures, Unity for the rest, and cached verdicts for unchanged inputs. `kit-test affected --transitive` includes indirect dependents in the code-only scope.
+- **Quick check while editing.** `kit-test quick --plan --json` lists fixture names in `scope.fixtures`. Run `kit-test quick` to execute that selection. Indirect calls, reflection and runtime bindings can escape static analysis.
+- **Thorough branch check.** `kit-test --plan` shows the planned routes. `kit-test` runs the branch's affected EditMode tests, using .NET for eligible fixtures, Unity for the rest, and cached verdicts for unchanged inputs. `kit-test affected --transitive` includes indirect dependents in the code-only scope.
 - **Run directly in Unity.** `kit-unity EditMode --all` runs the EditMode suite and excludes the `Integration` category by default. The first mirror import can take substantially longer than later runs.
 - **Handle failures.** `kit-test --failed` reruns outstanding failures. `kit-test --report` reads the previous failure messages and stack traces. Use `kit-test ignore` to manage [shared test exclusions](docs/tools.md#persistent-test-exclusions).
 

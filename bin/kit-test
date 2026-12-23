@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Every EditMode test, each once, where it runs fastest: plain .NET 8 with Unity's own DLLs, or Unity.
 
-  kit-test                    the branch's tests: test asm that reference what it changed (an asset
-                              it changed: those whose code reads files or assets too)
+  kit-test quick              quick check of changed fixtures and direct type uses, including inheritance
+  kit-test                    thorough branch check including transitive dependencies and asset changes
   kit-test affected           tests in changed asm and their direct dependents
   kit-test affected --transitive
                               also test asm that depend on changed asm indirectly
@@ -12,7 +12,7 @@
   kit-test --failed           the last run's failures in this checkout again, each where it runs fastest;
                               what still fails is left for the next --failed
   kit-test --report [name …]  the last run's failures with message and stack, and its compile errors; no run
-  kit-test --plan [scope]     what would run where — cache, .NET, Unity and its runs — and nothing runs
+  kit-test --plan [scope]     estimate selected tests and preview cache, .NET and Unity routing without running tests
   kit-test status | kill      this checkout's run in progress / stop it, as --timeout does (exit 143 for the run)
 
   .kit-test-ignore            project-root file: full test, fixture or namespace names, one per line; # comments
@@ -25,7 +25,7 @@
   --unity                     Unity only: what the cache does not answer runs there, whole test asm side
                               by side, no .NET — a plain headless run with the cache; no names, no --failed, no --net
   --no-cache                  run every test asm, and say which the cache would have skipped and how they did
-  --details                   show per-asm diagnostics, log paths and failed test names
+  --details                   show assembly routes in plans or diagnostics and failed tests in runs
   --progress=jsonl            stream run events to stderr; combine with --json for a final JSON result
   --timeout SEC               stop it all after SEC seconds — Unity, its mirror let go — and exit 5
 
@@ -506,6 +506,12 @@ def phase(label, outcome, marker="✓"):
     say(phase_line(label, outcome, marker, color=bool(LIVE)))
 
 
+def plan_phase(label, outcome):
+    if prune.LIVE:
+        prune.stage(None)
+        phase(label, outcome)
+
+
 def verdict(text):
     if LIVE:
         if TICKING:
@@ -724,16 +730,19 @@ def pool_size():
     editors that swap lose the time a mirror saves, and their tests time out."""
     free, pool = free_mirrors()
     size = max(1, min(pool, int(os.environ.get("GT_MIRRORS") or DEFAULT_MIRRORS)))
-    if free < size:
+    quiet = RUN.get("compact_plan")
+    if free < size and not quiet:
         say(f"mirrors · {free} of {pool} free now: {pool - free} held by other runs — a slot starts when one is let go")
     level, available = pressure()
     if available is None:
-        say("mirrors · 1: memory telemetry unavailable, using a conservative editor budget")
+        if not quiet:
+            say("mirrors · 1: memory telemetry unavailable, using a conservative editor budget")
         return 1
     if level >= 4:
-        say(f"mirrors · 1 of {pool}: memory pressure is critical ({available}% available)")
+        if not quiet:
+            say(f"mirrors · 1 of {pool}: memory pressure is critical ({available}% available)")
         return 1
-    if level >= 2 and size > 1:
+    if level >= 2 and size > 1 and not quiet:
         say(f"! memory pressure warns ({available}% available): {size} editors may swap · GT_MIRRORS={size - 1} runs fewer")
     return size
 
@@ -928,7 +937,10 @@ def unity_side_by_side(tests, catalog, label, prefixes=None, assemblies=None, sl
                     EXPECT[name] = expected(fixtures, by_regex, catalog, assemblies or {})
                     args = unity_group_args(fixtures, by_regex, name)
                     if by_regex == "selection":
-                        code, results = unity_run(args, name, selection=RUN["test_filter"])
+                        selection = RUN["test_filter"]
+                        if "type_fixtures" in RUN:
+                            selection = literal_prefixes([fixture for asm, _ in fixtures for fixture in RUN["type_fixtures"][asm]])
+                        code, results = unity_run(args, name, selection=selection)
                     else:
                         code, results = unity_run(args, name)
             except Exception as error:  # noqa: BLE001 — a thread's exception is lost: a slot that broke must not pass for clean
@@ -1412,11 +1424,12 @@ def stop_requested_for_run():
         return False
 
 
-def start_ticker():
+def start_ticker(plan=False):
     if TICKING:
         return
     stop = threading.Event()
-    thread = threading.Thread(target=ticker, args=(stop,), daemon=True)
+    thread = threading.Thread(target=prune.animate if plan else ticker, args=(stop,),
+                              kwargs={"show_time": False} if plan else {}, daemon=True)
     TICKING[:] = [stop, thread]
     thread.start()
 
@@ -1619,6 +1632,11 @@ def read_ignored_names(root):
 
 
 def ignore_pattern(names):
+    return literal_prefixes(names)
+
+
+def literal_prefixes(names):
+    """Factor shared namespaces to keep NUnit fixture filters short."""
     if not names:
         return ""
 
@@ -1854,7 +1872,7 @@ def excluding(pattern, excluded):
     return f"^(?!{excluded})" + (f"(?=[\\s\\S]*(?:{pattern}))" if pattern else "") + r"[\s\S]*$"
 
 
-def scope(argv, info, catalog=None, rerun=None):
+def scope(argv, info, catalog=None, rerun=None, *, quick=False):
     """(test assemblies, regex or None, label, everything, net only, the names typed). rerun: the last run's failures
     ([(test or fixture, name)]), for --failed: their exact names."""
     everything, net_only, base, names = "--all" in argv, "--net" in argv, None, []
@@ -1889,8 +1907,8 @@ def scope(argv, info, catalog=None, rerun=None):
         tests = sorted(set(tests) | {entry["asm"] for entry in catalog.values() if entry["asm"] in info
                                      and info[entry["asm"]].get("d", {}).get("includePlatforms") == ["Editor"]})
     pattern = "|".join(map(as_pattern, names)) or None
-    if code_only and pattern:
-        prune.die("affected scope takes no test names or namespaces")
+    if (quick or code_only) and pattern:
+        prune.die(f"{'quick' if quick else 'affected'} scope takes no test names or namespaces")
     if pattern:
         # the sources declare a method without its arguments: N.FooTests.Bar(1) finds its assembly by N.FooTests.Bar
         bare = [re.escape(without_instance(name)) for name in names if without_instance(name) != name]
@@ -1900,11 +1918,32 @@ def scope(argv, info, catalog=None, rerun=None):
     if everything:
         return tests, None, f"every EditMode test asm ({len(tests)})", True, net_only, []
     changed, base_note = prune.branch_changes(base)
+    prune.stage("Select tests")
     if "--direct" in argv:
         users, _ = prune.touched(changed, info, include_direct_users=True)
         return [name for name in tests if name in users], None, f"{base_note} · code only · direct references", False, net_only, []
     touched, _ = prune.touched(changed, info)
     users = set(prune.dependents(touched))
+    if quick:
+        prune.stage("Analyze changed types")
+        import kit_types
+        candidates = sorted(users.intersection(tests))
+        label = f"{base_note} · quick check · changed types"
+        try:
+            if not prune.DAG or any(path.endswith((".asmdef", ".asmdef.meta", ".asmref", ".asmref.meta"))
+                                    or path.endswith(".cs") and not os.path.exists(path) for path in changed):
+                raise ValueError("assembly changes, deleted code or missing compiler template")
+            matches = kit_types.pick(prune, candidates, changed, catalog or {}, Path(CACHE, "types.json")) if candidates else {}
+            fixtures = sorted({fixture for group in matches.values() for fixture in group})
+            pattern = literal_prefixes(fixtures)
+            if len(pattern.encode()) > 24000:
+                raise ValueError("fixture filter too long")
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            reason = str(error) if isinstance(error, ValueError) else "type analysis unavailable"
+            RUN["type_fallback"] = True
+            return candidates, None, f"{label} · whole asm fallback ({reason})", False, net_only, []
+        RUN["type_fixtures"] = matches
+        return sorted(matches), pattern, f"{label} · {plural(len(fixtures), 'fixture')}", False, net_only, []
     # an asset the branch changed (a prefab, a .json a test reads) reaches the tests whose code reads files or
     # assets — the rule of the cache key; a script's or folder's .meta, or a note, is no asset
     assets = [] if code_only else [path for path in changed if not path.endswith((".cs", ".asmdef", ".meta", ".md"))]
@@ -2499,14 +2538,19 @@ def main(argv):
     """graph_run, with what it sets for its waves (EDITORS) and its progress (RUN, NET, the ticker) gone when it
     ends: a wave run on its own has none."""
     global EXCLUDED, SHOW_DETAILS
-    if argv[:1] not in (["ignore"], ["status"], ["kill"]) and not {"--plan", "--report"}.intersection(argv):
+    if argv[:1] not in (["ignore"], ["status"], ["kill"]) and "--report" not in argv:
         SHOW_DETAILS = "--details" in argv
         argv = [arg for arg in argv if arg != "--details"]
     flags = ignore_arguments(argv[1:])[1] if argv[:1] == ["ignore"] else argv
     if "--plan" in flags and ("--report" in argv or argv[:1] in (["status"], ["kill"], ["ignore"])):
         prune.die("--plan cannot be combined with --report, status, kill or ignore")
     json_to = sys.stdout if "--json" in flags and "--plan" in flags else None
+    live_plan = LIVE is not None and "--plan" in flags and json_to is None
     try:
+        if live_plan:
+            prune.LIVE = LIVE
+            prune.stage("Prepare test plan")
+            start_ticker(plan=True)
         if json_to is not None:
             with contextlib.redirect_stdout(sys.stderr):
                 return graph_run(argv, json_to=json_to)
@@ -2525,6 +2569,9 @@ def main(argv):
             TICKING[0].set()
             TICKING[1].join()
             TICKING.clear()
+        if live_plan:
+            prune.stage(None)
+            prune.LIVE = None
         RUN.clear()
         NET.clear()
 
@@ -2539,7 +2586,12 @@ def graph_run(argv, json_to=None):
     help_args = ["ignore", *ignore_flags] if ignore_flags is not None else argv
     if kit_help.show("kit-test", help_args, __doc__):
         return 0
-    if argv[:1] == ["affected"]:
+    quick = argv[:1] == ["quick"]
+    if quick:
+        for arg in argv[1:]:
+            if arg in ("--direct", "--transitive", "--code-only", "--unity", "--all", "--failed", "--report"):
+                prune.die(f"quick cannot be combined with {arg}")
+    elif argv[:1] == ["affected"]:
         direct, transitive = "--direct" in argv, "--transitive" in argv
         if direct and transitive:
             prune.die("--direct and --transitive cannot be combined")
@@ -2584,13 +2636,16 @@ def graph_run(argv, json_to=None):
     if "--report" in argv:
         return show_report([arg for arg in argv if arg != "--report"])
     plan = "--plan" in argv
+    compact_plan = RUN["compact_plan"] = plan and not SHOW_DETAILS and json_to is None
     argv = [arg for arg in argv if arg not in ("--plan", "--json")]
     argv = take_timeout(argv, start=not plan)
-    prune.setup(refresh=not plan, allow_missing_template="--net" not in argv)
+    with contextlib.redirect_stdout(sys.stderr) if compact_plan else contextlib.nullcontext():
+        prune.setup(refresh=not plan, allow_missing_template="--net" not in argv)
     cold_discovery = prune.DAG is None
     exclusions = read_ignored_names(prune.REPO)
     EXCLUDED = ignore_pattern(exclusions)
     info, _ = prune.load()
+    plan_phase("Read asmdefs", prune.assemblies(len(info)))
     START.update(platform.memory_status())
     if not plan:
         os.makedirs(CACHE, exist_ok=True)
@@ -2616,7 +2671,9 @@ def graph_run(argv, json_to=None):
         if not rerun:
             print(f"✗ no test to rerun: the last run's {describe_pending(pending)} · run kit-test")
             return 2
-    tests, pattern, label, everything, net_only, names = scope(argv, info, state["catalog"], rerun)
+    prune.stage("Select tests")
+    tests, pattern, label, everything, net_only, names = scope(argv[1:] if quick else argv, info, state["catalog"],
+                                                             rerun, quick=quick)
     unity_only_run = "--unity" in argv
     if unity_only_run and (pattern or net_only):
         print("✗ --unity runs whole test asm, the branch's or --all: for names use kit-unity <name>, and --net is the other way")
@@ -2629,7 +2686,7 @@ def graph_run(argv, json_to=None):
     filtered = assemblies_with_exclusions(exclusions, selected, exclusion_info, state["catalog"])
     RUN.update(filtered_assemblies=sorted(filtered), test_filter=pattern or "")
     if filtered:
-        label += " · .kit-test-ignore in " + (", ".join(sorted(filtered)) if SHOW_DETAILS or plan else f"{len(filtered)} asm")
+        label += " · .kit-test-ignore in " + (", ".join(sorted(filtered)) if SHOW_DETAILS or json_to is not None else f"{len(filtered)} asm")
     if net_only and exclusions:
         pattern = excluding(pattern, EXCLUDED)
     if cold_discovery and not pattern and not net_only:
@@ -2645,6 +2702,10 @@ def graph_run(argv, json_to=None):
     if not tests and not full_unity:
         print(f"✗ no test asm to run · {label}")
         return 4
+    if plan:
+        exclusions_note = f" · {len(filtered)} with exclusions" if filtered else ""
+        plan_phase("Select tests", f"{len(selected)} test asm{exclusions_note}")
+        prune.stage("Check cache")
     # a test assembly new on this branch has no rsp in the template: .NET cannot build it, Unity runs it by prefix
     scoped = tests
     candidates = [name for name in tests if net_only or name not in filtered]
@@ -2661,9 +2722,10 @@ def graph_run(argv, json_to=None):
     for path in [] if plan else os.listdir(f"{OUT}/results"):  # a plan keeps the last run's: --report reads them
         os.remove(f"{OUT}/results/{path}")
     present = present_here(info)
-    away = sorted(fixture for fixture, entry in state["catalog"].items() if entry["asm"] in tests and not present(fixture, entry))
-    if away:
-        phase("Check catalog", f"{len(away)} fixtures outside checkout")
+    if not compact_plan:
+        away = sum(entry["asm"] in tests and not present(fixture, entry) for fixture, entry in state["catalog"].items())
+        if away:
+            phase("Check catalog", f"{plural(away, 'fixture')} outside checkout")
     src = {name: sources_hash(info, name) for name in tests}
     declared_unity = {fixture: (name, methods) for name in tests if not net_only
                       for fixture, (_, methods) in fixtures(prune.scripts(info[name]["dir"]), test_pattern=UNITY_TEST).items()}
@@ -2709,12 +2771,19 @@ def graph_run(argv, json_to=None):
         phase("Check cache", f"{len(cached)} asm reused" + (f" · {len(canary)} to recheck" if canary and not no_cache else ""))
     here = lambda catalog_: {fixture: entry for fixture, entry in catalog_.items() if present(fixture, entry)}
     from_cache = lambda catalog_: [test for entry in here(catalog_).values() if entry["asm"] in cached for test in entry["tests"]]
+    if plan:
+        plan_phase("Check cache", f"{len(cached)} asm reused")
+        prune.stage("Estimate tests")
+        estimated_tests = estimate_plan_tests(selected, state["catalog"], exclusion_info, present, cases)
+        plan_phase("Estimate tests", f"≈{plural(estimated_tests, 'test')}" if estimated_tests is not None else "test count unknown")
+        prune.stage("Plan routes")
     if plan and (unity_only_run or not tests and not new and not filtered):
         names_ = [name for name in dict.fromkeys(scoped + foreign) if name not in cached] if unity_only_run else []
         where = {name: [{"engine": "unity", "mode": "whole"}] for name in names_}
         where.update({name: [{"engine": "cache", "mode": "assembly"}] for name in cached})
         _, slots = whole_slots(names_, state["catalog"], everything and unity_only_run, cached)
-        return show_plan(label, cached, canary, where, slots, json_to=json_to, exclusions=exclusions)
+        return show_plan(label, cached, canary, where, slots, json_to=json_to, exclusions=exclusions,
+                         estimated_tests=estimated_tests)
     case_owners = {}
     if not plan:
         register_cases(case_owners, ((test, name) for name in cached for test in catalog_names[name]))
@@ -2780,7 +2849,8 @@ def graph_run(argv, json_to=None):
     unity_fixture_cases = {test for fixture in unity_fixtures for test in state["catalog"].get(fixture, {}).get("tests", ())}
     previous_pairs = {name: remaining for name, cases_ in previous_pairs.items() if (remaining := cases_ - unity_fixture_cases)}
     routed_assemblies = previous_pairs.keys() | unity_pairs.keys()
-    group_selection = pattern and (cold_discovery or filtered and not rerun)
+    by_type = RUN.get("type_fixtures")
+    group_selection = pattern and (by_type or cold_discovery or filtered and not rerun)
     if not net_only and (group_selection or routed_assemblies and unity_first is not None):
         catalog = state["catalog"]
         net_assemblies = {catalog[fixture]["asm"] for fixture in on_net}
@@ -2791,7 +2861,7 @@ def graph_run(argv, json_to=None):
         native.update(asm_of[fixture] for fixture in first_prefixes)
         native.update(entry["asm"] for entry in catalog.values() if entry["asm"] in net_assemblies
                       and any(test in unity_first for test in entry["tests"]))
-        combined = bool(pattern and (cold_discovery or len(native) > 1)) or bool(native & routed_assemblies)
+        combined = bool(pattern and (cold_discovery or len(native) > 1 or by_type and native)) or bool(native & routed_assemblies)
         if combined:
             # Discover new cases under the original name filter on the first editor launch.
             whole_asm = whole_cost(sorted(native), catalog)
@@ -2803,7 +2873,13 @@ def graph_run(argv, json_to=None):
     size = pool_size() if unity_args else 1
     EDITORS[:] = [threading.BoundedSemaphore(size)]
     PHASES["plan_sec"] = round(time.time() - T0, 3)  # what is known before the first run starts
-    if combined:
+    if combined and by_type:
+        # Unity matches the regex across every discovered case. Limit each mirror to its own fixtures.
+        weights = {name: regex_cost(by_type[name]) for name in whole_asm}
+        groups = min(size, worth(set(), state["catalog"], assemblies=weights))
+        slots_1 = [[([(name, []) for members, _ in slot for name, _ in members], "selection")]
+                   for slot in split(set(), state["catalog"], groups, assemblies=weights)]
+    elif combined:
         slots_1 = [[([(name, []) for name in whole_asm], "selection")]]
     else:
         slots_1 = plan_side_by_side(unity_first, state["catalog"], run_prefixes, whole_asm, size) \
@@ -2822,7 +2898,8 @@ def graph_run(argv, json_to=None):
             where.update({name: [{"engine": "unity", "mode": "whole"}] for name in filtered})
             slots_1 = [[([], "all")]]
         return show_plan(label, cached, canary, where, slots_1, learning=unity_first is None and unity_args,
-                         json_to=json_to, exclusions=exclusions)
+                         json_to=json_to, exclusions=exclusions, estimated_tests=estimated_tests,
+                         unity_fallback=not net_only and unity_first is not None)
     RUN["native_cases"] = {name: sorted(unity_pairs[name]) for name in whole_asm if combined and name in unity_pairs}
     required_native = {test for cases_ in RUN["native_cases"].values() for test in cases_}
     planned_net = {test for cases_ in learned.values() for test in cases_}
@@ -3696,6 +3773,9 @@ def show_report(argv):
 def plan_by_assembly(catalog, tests, unity_first, on_net, prefixes, whole, net_only, owners):
     """Return typed routes from the same routing decision used by a run."""
     if net_only:
+        if RUN.get("type_fixtures"):
+            return {name: [{"engine": "dotnet", "mode": "fixtures", "count": len(RUN["type_fixtures"][name])}]
+                    for name in tests}
         return {name: [{"engine": "dotnet", "mode": "every"}] for name in tests}
     asm = {fixture: entry["asm"] for fixture, entry in catalog.items()} | owners
     owner = {test: fixture for fixture, entry in catalog.items() for test in entry["tests"]}
@@ -3720,7 +3800,78 @@ def plural(count, noun):
     return f"{count} {noun}{'' if count == 1 else 's'}"
 
 
-def show_plan(label, cached, canary, where, slots, learning=False, json_to=None, exclusions=()):
+def filtered_plan_counts(expected, selected):
+    """Filtered assemblies skip catalog learning. Accept a first-wave report only when the known
+    exclusions account for every missing case in NUnit's assembly discovery count."""
+    counts = {}
+    if not expected:
+        return counts
+    latest = {}
+    for path in Path(OUT).glob("unity-1.*.xml"):
+        if not path.stem.split(".")[-1].isdigit():
+            continue
+        try:
+            stamp = path.stat().st_mtime
+            if stamp < min(since for _, since in expected.values()):
+                continue
+            report = ET.parse(path)
+        except (OSError, ET.ParseError, LookupError, ValueError):
+            continue
+        for suite in report.iterfind(".//test-suite[@type='Assembly']"):
+            name = os.path.basename(suite.get("name", "")).removesuffix(".dll")
+            if name not in expected:
+                continue
+            excluded, since = expected[name]
+            if stamp < max(since, latest.get(name, 0)):
+                continue
+            names = [case.get("fullname") for case in suite.iter("test-case")]
+            if names and all(names) and str(len(names) + excluded) == suite.get("testcasecount"):
+                counts[name] = sum(1 for test in names if selected(test))
+                latest[name] = stamp
+    return counts
+
+
+def estimate_plan_tests(assemblies, catalog, info, present, cached_cases):
+    """Count the selection once, before splitting work between .NET, Unity and the verdict cache."""
+    pattern = re.compile(RUN["test_filter"]) if RUN["test_filter"] else None
+    excluded = re.compile(EXCLUDED) if EXCLUDED else None
+
+    def selected(test):
+        return (not pattern or pattern.search(test)) and not (excluded and excluded.match(test))
+
+    known = collections.defaultdict(dict)
+    for fixture, entry in catalog.items():
+        if entry["asm"] in assemblies and present(fixture, entry):
+            known[entry["asm"]][fixture] = entry
+    counts, reports = {}, {}
+    for name in assemblies:
+        if not pattern and cached_cases.get(name) is not None:
+            counts[name] = cached_cases[name]
+            continue
+        entries = known[name]
+        targets = RUN.get("type_fixtures", {}).get(name, ())
+        if name in info and (not entries or set(targets) - entries.keys()):
+            # On a cold checkout a declared method stands in for its not-yet-discovered cases.
+            for fixture, (_, methods) in fixtures(prune.scripts(info[name]["dir"])).items():
+                entries.setdefault(fixture, {"tests": methods})
+        if not entries:
+            continue
+        tests = [(test, entry.get("copies", {}).get(test, 1)) for entry in entries.values() for test in entry["tests"]]
+        counts[name] = sum(n for test, n in tests if selected(test))
+        if name in RUN["filtered_assemblies"] and name in info:
+            ignored = sum(n for test, n in tests if excluded.match(test))
+            if ignored:
+                try:
+                    since = max(os.path.getmtime(path) for path in [".kit-test-ignore", *prune.scripts(info[name]["dir"])])
+                except OSError:
+                    continue
+                reports[name] = ignored, max(since, max(entry.get("at", 0) for entry in entries.values()))
+    counts.update(filtered_plan_counts(reports, selected))
+    return sum(counts.values()) if counts else None
+
+
+def show_plan(label, cached, canary, where, slots, learning=False, json_to=None, exclusions=(), estimated_tests=None,
+              unity_fallback=False):
     """Show the selected routes without running tests."""
     modes = {"selection": "selection", "assemblies": "whole", "complement": "complement", "all": "all", True: "prefix", False: "name"}
     runs = [{"index": index, "groups": [{"mode": "all" if mode == "complement" and not fixtures else modes[mode],
@@ -3730,12 +3881,30 @@ def show_plan(label, cached, canary, where, slots, learning=False, json_to=None,
     if json_to is not None:
         payload = {"schema_version": 1, "tool": "kit-test", "action": "plan", "exit_code": 0, "scope": {"label": label}, "exclusions": list(exclusions),
                    "assemblies": [{"name": name, "routes": where[name]} for name in sorted(where)],
-                   "counts": {"assemblies": len(where), "cached": len(cached), "on_net": on_net,
+                   "counts": {"assemblies": len(where), "estimated_tests": estimated_tests, "cached": len(cached), "on_net": on_net,
                               "unity_runs": len(runs), "exclusions": len(exclusions)},
                    "cache": {"assemblies": sorted(cached), "canary": sorted(canary)},
                    "unity_runs": runs, "learning": learning, "execution": False}
+        if "type_fixtures" in RUN:
+            payload["scope"]["fixtures"] = sorted(f for group in RUN["type_fixtures"].values() for f in group)
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True), file=json_to)
         return 0
+    prune.stage(None)
+    if SHOW_DETAILS:
+        show_plan_details(label, cached, canary, where, runs, learning)
+    estimate = f"≈{plural(estimated_tests, 'test')}" if estimated_tests is not None else "test count unknown"
+    parts = [estimate, f"{len(cached)} test asm cached", f"{on_net} on .NET",
+             plural(len(runs), "Unity run") if runs else "no Unity run"]
+    if on_net and unity_fallback:
+        destination = "a second Unity run" if runs else "Unity"
+        parts.append(f"a .NET failure would go to {destination}")
+    if RUN.get("type_fallback"):
+        parts.append("whole asm fallback")
+    print("✓ plan · " + " · ".join([*parts, "nothing ran"]))
+    return 0
+
+
+def show_plan_details(label, cached, canary, where, runs, learning):
     print(f"plan · {label}")
     if cached:
         print(f"  cache · {len(cached)} test asm passed with the same inputs before"
@@ -3764,10 +3933,6 @@ def show_plan(label, cached, canary, where, slots, learning=False, json_to=None,
                           f"{plural(len(group['fixtures']), 'fixture')} by regex" if mode == "prefix" else
                           f"{plural(len(group['tests']), 'test')} by name")
         print(f"  Unity run 1.{run['index']} · " + " then ".join(groups))
-    print(f"✓ plan · {len(cached)} test asm cached · {on_net} on .NET · "
-          + (f"{plural(len(runs), 'Unity run')}" if runs else "no Unity run")
-          + (" · a .NET failure would go to a second Unity run" if on_net else "") + " · nothing ran")
-    return 0
 
 
 def describe_pending(pending):
@@ -4041,7 +4206,9 @@ if __name__ == "__main__":
     jsonl = "--progress=jsonl" in help_args
     if jsonl:
         args = [arg for arg in args if arg != "--progress=jsonl"]
-    inspection = args[:1] in (["status"], ["kill"], ["ignore"]) or bool({"--report", "--plan"} & set(args))
+    control = args[:1] in (["status"], ["kill"], ["ignore"]) or "--report" in args
+    plan = "--plan" in args
+    inspection = control or plan
     JSON_RUN = "--json" in args and not inspection
     if jsonl and inspection:
         sys.exit("--progress=jsonl is for test runs")
@@ -4054,9 +4221,9 @@ if __name__ == "__main__":
         sys.stdout = sys.stderr
     if jsonl:
         EVENTS = JsonProgress(JSON_RUN)
-    elif not (JSON_RUN or inspection) and supports_live_output(sys.stdout):
+    elif not control and "--json" not in args and supports_live_output(sys.stdout):
         LIVE = sys.stdout = LiveProgress(sys.stdout)
-        LIVE.update("Preparing test run", 0, show_time=False)
+        LIVE.update("Prepare test plan" if plan else "Preparing test run", 0, show_time=False)
     status_file, history_file = (os.environ.pop(key, None) for key in ("UT_STATUS_FILE", "UT_HISTORY_FILE"))
     code = 1
     tail = None
@@ -4071,7 +4238,7 @@ if __name__ == "__main__":
                                                   label=" ".join(["EditMode · kit-test", *args]),
                                                   branch=f"{head or 'detached'} @ {rev or '?'}"), new=True)
             sys.stdout = tail = Tail(sys.stdout)
-        if EVENTS or LIVE:
+        if EVENTS or LIVE and not inspection:
             start_ticker()
         code = main(args)
     except SystemExit as stop:

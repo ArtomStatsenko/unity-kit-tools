@@ -44,6 +44,7 @@ Use `kit-test --details` for per-assembly diagnostics, Unity log paths and the c
 kit-test --plan
 kit-test
 kit-test affected --base origin/develop
+kit-test quick --plan --json
 kit-test affected --transitive
 kit-test --all
 kit-test ExampleTests
@@ -57,8 +58,9 @@ Names are regular expressions against full test names. Names and `-n` namespaces
 
 | Option or command | Behavior |
 | --- | --- |
-| `--plan` | Print routing, cached assemblies, and planned Unity runs; execute no tests. |
+| `--plan` | Show progress as the plan is calculated in a terminal, then summarize the estimated test count, cached assemblies and .NET/Unity routing. Redirected output contains the summary line. Add `--details` to see assembly names and routes. |
 | `affected` | Run changed EditMode test assemblies and those with a direct reference to a changed assembly. Uses the same Git diff as `kit-asm check`. Compilation still builds the dependencies needed by those tests. |
+| `quick` | Select changed fixtures and fixtures referencing changed types, including derived types, implementations and inherited tests. Use `--plan --json` to inspect `scope.fixtures` before exclusions. Incompatible with `--unity`, `--direct` and `--transitive`. |
 | `affected --transitive` | Also select test assemblies that depend on a changed assembly indirectly. |
 | `--all` | Full known EditMode scope rather than the branch scope. |
 | `--failed` | Rerun outstanding failures from the last run, using normal routing. |
@@ -68,6 +70,10 @@ Names are regular expressions against full test names. Names and `-n` namespaces
 | `--no-cache` | Execute every selected test assembly rather than reuse verdicts. Keeps learned routing and build/import caches. |
 | `--timeout SEC` | Stop the run and its owned processes after the deadline. |
 | `status` / `kill` | Inspect or stop this checkout's run. |
+
+`kit-test quick --plan`, `kit-test affected --plan` and `kit-test --plan` show an approximate total after `.kit-test-ignore` exclusions, including cached cases. The estimate uses the local test catalog and saved Unity results. Without discovery data, a test method can stand in for several parameterized cases. New or changed tests may affect the actual total. With `--json`, `counts.estimated_tests` is a number or `null` when no estimate is available.
+
+For a quick check, `kit-test quick` uses the .NET SDK's Roslyn libraries and the Editor's compiler settings to resolve current project sources. It checks whole fixtures, including setup and base classes. Static references can miss indirect calls through helpers, dependency injection, reflection and serialized data. Run `kit-test` for broader branch coverage. If analysis is unavailable, code was deleted or assembly definitions changed, the plan reports a fallback to whole dependent assemblies.
 
 A fixture goes to .NET after compatible Unity/.NET listing and two clean .NET runs have established it. A new passing method in such a fixture can be provisional until the next `--all` or `--unity` confirmation. Failures or fixtures without the qualifying streak go to Unity in a normal run.
 
@@ -114,7 +120,7 @@ Company.Tests.LegacyTests
 
 Commit the file to share the exclusions with the team. Names are literal and case-sensitive (regex and glob patterns are not supported), with a `.` or `(` boundary: `LegacyTests` does not match `LegacyTestsOther`. Use the exact full name printed by the runner for a parameterized case. Blank lines and whole-line `#` comments are ignored; UTF-8 with or without a BOM is accepted. Semicolons and control characters are rejected. Remove an exact entry with `kit-test ignore --remove FULL_NAME` or edit its line directly to restore those tests, provided no other ignore entry still covers them. A missing or comment-only file keeps the usual behavior.
 
-An active list applies after scope selection, including `--failed`, `--unity`, and `--net`; it never expands the requested scope. Run and plan labels identify the assemblies with exclusions. Those assemblies run in Unity, or on .NET with `--net`, without reusing or updating result verdicts or learning from partial fixtures. Other assemblies retain normal routing, learning and result caching. Compilation and Unity import caches remain available. `--plan` runs nothing; if exclusions leave no matching tests, an actual run exits 4. A direct `kit-unity` invocation does not read this file. `--report` reads the recorded results without applying a newly edited ignore list. The existing restriction on combining explicit `--unity` with names, `--failed`, or `--net` still applies.
+An active list applies after scope selection, including `--failed`, `--unity`, and `--net`; it never expands the requested scope. Use `--plan --details` to see which assemblies have exclusions. Those assemblies run in Unity, or on .NET with `--net`, without reusing or updating result verdicts or learning from partial fixtures. Other assemblies retain normal routing, learning and result caching. Compilation and Unity import caches remain available. `--plan` runs nothing; if exclusions leave no matching tests, an actual run exits 4. A direct `kit-unity` invocation does not read this file. `--report` reads the recorded results without applying a newly edited ignore list. The existing restriction on combining explicit `--unity` with names, `--failed`, or `--net` still applies.
 
 For compatible built-in Unity Test Framework versions, the disposable mirror uses a local copy that checks the assembly before applying name filters. For filtered EditMode runs targeting named assemblies, compatible versions discover tests in those assemblies and their dependents. Unity applies its normal category and name filters to the discovered tests. Unity may reimport the package on first use. Projects with a custom or unsupported test framework use their original package.
 
@@ -250,14 +256,15 @@ Default editor logs:
 
 ## `kit-csproj`
 
-Updates `<Compile>` entries in existing project-root `.csproj` files to match `.cs` files on disk, including additions, deletions, and moves. It uses assembly ownership from `.asmdef` files, not a namespace prefix.
+Updates `<Compile>` and `<ProjectReference>` entries in existing Unity-generated root `.csproj` files. Source ownership follows `.asmdef` and `.asmref` files. The command resolves direct references by assembly name or Unity GUID in `Assets/` and embedded `Packages/`, adds missing links and removes stale links between known assemblies. Selecting a project updates only its outgoing references and sources.
 
 ```text
+kit-csproj --dry-run --json
 kit-csproj
 kit-csproj Company.Product.Tests
 ```
 
-References, new assemblies without a `.csproj`, and the solution still need Unity generation. Files outside an assembly definition are not a substitute for Unity's default-assembly project generation. Review the generated project-file diff.
+Unity still generates new projects, default assemblies, the solution, DLL references and external package references. A missing local dependency project skips the referring project and returns exit code 1. References outside the known local assembly set are preserved. Review the preview and regenerate in Unity after deleting or renaming assemblies.
 
 ## `kit-sub`
 

@@ -125,12 +125,14 @@ def stage(label, done=None, total=None):
             EVENTS.emit("progress", phase=label, **counts)
 
 
-def animate(stop):
+def animate(stop, *, show_time=None):
     if EVENTS:
         while not stop.wait(1):
             EVENTS.emit("heartbeat")
         return
     started = time.monotonic()
+    if show_time is None:
+        show_time = CHECK_SUMMARY is None
     while not stop.is_set():
         with STAGE_LOCK:
             label, done, total = STAGE
@@ -138,7 +140,7 @@ def animate(stop):
                 status = label if total is None else f"{label} {done}/{total}"
                 if label == "Test single removals" and total is not None:
                     status += " refs"
-                LIVE.update(status, time.monotonic() - started, show_time=CHECK_SUMMARY is None)
+                LIVE.update(status, time.monotonic() - started, show_time=show_time)
         stop.wait(0.1)
 
 

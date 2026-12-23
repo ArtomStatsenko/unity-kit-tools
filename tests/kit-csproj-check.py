@@ -89,4 +89,39 @@ with tempfile.TemporaryDirectory() as tmp:
     assert run('A').returncode == 0
     updated = (root/'A.csproj').read_bytes()
     assert updated.startswith(b'<Project>') and updated.count(b'\n\n') == 1
+
+    # A filtered sync still resolves other projects, including GUID references.
+    write('Assets/A/B/B.asmdef.meta', 'guid: b\n')
+    write('Assets/A/A.asmdef','{"name":"A","references":["GUID:b","GUID:package","External"]}')
+    guid = '{53121e35-622a-0041-855e-5295900ccb23}'
+    write('Company.B.csproj', f'<Project>\n  <PropertyGroup><ProjectGuid>{guid}</ProjectGuid></PropertyGroup>\n</Project>\n')
+    csproj('A','Assets/A/x.cs')
+    external = b'    <ProjectReference Include="External.csproj" />\r\n'
+    stale = b'    <ProjectReference Include="C.csproj" />\r\n'
+    csproj('C','Assets/C/z.cs')
+    before = project.read_bytes().replace(b'  </ItemGroup>',external+stale+b'  </ItemGroup>')
+    project.write_bytes(before)
+    preview = run('--dry-run','--json','A')
+    change = json.loads(preview.stdout)['projects'][0]
+    assert change['references_added'] == ['Company.B'] and change['references_removed'] == ['C']
+    assert project.read_bytes() == before
+    assert run('A').returncode == 0
+    updated = project.read_bytes()
+    assert external in updated and stale not in updated and b'Assets/A/new.cs' in updated
+    assert f'<Project>{guid}</Project>\r\n      <Name>Company.B</Name>'.encode() in updated
+    assert updated.startswith(b'\xef\xbb\xbf') and b'\n' not in updated.replace(b'\r\n',b'')
+    write('Assets/A/A.asmdef','{"name":"A","references":["Company.B"]}')
+    assert run('A').returncode == 0 and project.read_bytes() == updated
+    write('Assets/A/A.asmdef','{"name":"A","references":[]}')
+    assert run('A').returncode == 0 and b'Company.B' not in project.read_bytes()
+    assert external in project.read_bytes()
+    write('Assets/A/A.asmdef','{"name":"A","references":["Company.B"]}')
+    project.write_bytes(original)
+    assert run('A').returncode == 0 and b'Company.B.csproj' in project.read_bytes()
+    project.write_bytes(original.replace(b'    <Compile Include="Assets/A/x.cs" />\n',external))
+    assert run('A').returncode == 0 and b'Company.B.csproj' in project.read_bytes()
+    assert 'Assets/A/x.cs' in compiles('A') and external in project.read_bytes()
+    (root/'Company.B.csproj').unlink()
+    project.write_bytes(original)
+    assert run('A').returncode == 1 and project.read_bytes() == original
 print('✓ csproj ownership, Unicode/XML, BOM/CRLF and idempotent updates')

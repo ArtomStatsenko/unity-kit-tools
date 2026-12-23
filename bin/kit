@@ -10,55 +10,84 @@ import kit_platform
 from kit_preview import _read_key
 from kit_progress import styled, supports_live_output
 
-ACTIONS = (
-    ("Run tests", "Test changes on this branch", "kit-test"),
-    ("Preview test plan", "See which tests would run", "kit-test", "--plan"),
-    ("Rerun failures", "Repeat the last failed tests", "kit-test", "--failed"),
-    ("View failures", "Read messages and stack traces", "kit-test", "--report"),
-    ("Check asm", "Inspect references and usings", "kit-asm", "check"),
-    ("Run status", "Inspect the current test run", "kit-test", "status"),
-    ("Run affected tests", "Test changed asm and their direct dependents", "kit-test", "affected"),
-    ("Sync C# projects", "Update .csproj compile lists", "kit-csproj"),
+PROJECT_ACTIONS = (
+    ("Tests", "Run tests, preview plans, and inspect results", "Tests"),
+    ("Assemblies", "Check, compile, and inspect assemblies", "Assemblies"),
+    ("Sync C# projects", "Update .csproj sources and project references", ("kit-csproj",)),
 )
+
+TEST_ACTIONS = (
+    ("Quick check", "Changed types and their descendants", ("kit-test", "quick")),
+    ("Thorough check", "Transitive dependencies and assets", ("kit-test",)),
+    ("Preview test plan", "See what the thorough check would run", ("kit-test", "--plan")),
+    ("Rerun failures", "Repeat failed tests", ("kit-test", "--failed")),
+    ("View failures", "Read errors and stack traces", ("kit-test", "--report")),
+    ("Run status", "Inspect the current run", ("kit-test", "status")),
+)
+
+ASM_ACTIONS = (
+    ("Check branch", "Find reference and using issues in changed assemblies", ("kit-asm", "check")),
+    ("Compile branch", "Compile changed assemblies and their dependents", ("kit-asm", "compile")),
+    ("Inspect references", "Find unused assembly references across the project", ("kit-asm", "refs")),
+    ("Inspect usings", "Find unnecessary using directives across the project", ("kit-asm", "usings")),
+    ("Inspect engine use", "Find what requires UnityEngine", ("kit-asm", "engine")),
+    ("Check Unity-free", "Validate noEngineReferences dependency trees", ("kit-asm", "core")),
+    ("Normalize to names", "Review name references in changed asmdefs", ("kit-asm", "normalize-refs", "string")),
+    ("Normalize to GUIDs", "Review GUID references in changed asmdefs", ("kit-asm", "normalize-refs", "guid")),
+    ("Fix branch", "Apply reference and using fixes to changed assemblies", ("kit-asm", "fix")),
+)
+
+MENUS = {"": PROJECT_ACTIONS, "Tests": TEST_ACTIONS, "Assemblies": ASM_ACTIONS}
 
 
 def menu():
     args = sys.argv[1:]
     if args or not (sys.stdin.isatty() and sys.stdout.isatty()):
         print(__doc__, "Run kit in an interactive terminal, or use a command directly:", sep="\n")
-        for name, _, *command in ACTIONS:
-            print(f"  {' '.join(command):22} {name}")
+        for name, _, command in (*TEST_ACTIONS, *ASM_ACTIONS, *PROJECT_ACTIONS):
+            if isinstance(command, tuple):
+                print(f"  {' '.join(command):31} {name}")
         return int(bool(args and args not in (["--help"], ["-h"])))
+    section = ""
     selected = 0
-    shortcuts = "123456789"[:len(ACTIONS)]
     # The alternate screen keeps the invoking terminal and the command's output intact.
     ansi = supports_live_output(sys.stdout)
     try:
         if ansi:
             print("\033[?1049h", end="")
         while True:
-            title = styled("Unity Kit Tools", "1") if ansi else "Unity Kit Tools"
-            rows = [title, ""]
-            for index, (name, description, *_) in enumerate(ACTIONS):
+            actions = MENUS[section]
+            title = f"Unity Kit Tools / {section}" if section else "Unity Kit Tools"
+            rows = [styled(title, "1") if ansi else title, ""]
+            for index, (name, description, *_) in enumerate(actions):
                 marker = "➤" if index == selected else " "
                 label = f"{marker} {index + 1}. {name:20}"
                 if ansi and index == selected:
                     label = styled(label, "1;36")
                 rows.append(f"{label} {description}")
-            print(("\033[H" if ansi else "") + "\n".join(rows))
-            key = _read_key(f"\n↑↓  Select   Enter  Run   1–{shortcuts[-1]}  Run directly   Q  Quit  ", arrows=True)
+            print(("\033[H\033[J" if ansi else "") + "\n".join(rows))
+            confirm = "Run" if section else "Open / Run"
+            back = "   Esc / 0  Back" if section else ""
+            key = _read_key(f"\n↑↓  Select   Enter  {confirm}   1–{len(actions)}  Choose{back}   Q  Quit  ", arrows=True)
             if key in ("up", "down"):
-                selected = (selected + (1 if key == "down" else -1)) % len(ACTIONS)
-            elif key in ("\n", "\r"):
-                break
-            elif len(key) == 1 and key in shortcuts:
-                selected = int(key) - 1
-                break
-            elif key.lower() == "q" or key in ("", "\x04", "\x03"):
+                selected = (selected + (1 if key == "down" else -1)) % len(actions)
+                continue
+            if key.lower() == "q" or key in ("", "\x04", "\x03"):
                 return 0
+            if key in ("\x1b", "0") and section:
+                section, selected = "", parent_selected
+                continue
+            if key in "123456789"[:len(actions)]:
+                selected = int(key) - 1
+            elif key not in ("\n", "\r"):
+                continue
+            _, _, command = actions[selected]
+            if isinstance(command, tuple):
+                break
+            section, parent_selected, selected = command, selected, 0
     finally:
         print("\033[?1049l" if ansi else "\n", end="", flush=True)
-    _, _, tool, *arguments = ACTIONS[selected]
+    tool, *arguments = command
     marker = styled("➤", "36") if ansi else "➤"
     print(marker, " ".join([tool, *arguments]), flush=True)
     command = kit_platform.command(Path(__file__).with_name(tool), *arguments)

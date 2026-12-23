@@ -6,7 +6,7 @@ Run project commands with the Unity checkout root as the working directory. Star
 
 | Task | Invocation | Read from the result |
 | --- | --- | --- |
-| Plan the branch's EditMode checks | `kit-test --plan --json` | Selected assemblies and routes, cache candidates, exclusions and first-wave Unity work. Planning requires an imported compiler template. |
+| Plan the branch's EditMode checks | `kit-test --plan --json` | Estimated test count (`counts.estimated_tests`, nullable), selected assemblies and routes, cache candidates, exclusions and first-wave Unity work. Planning requires an imported compiler template. |
 | Run the branch's tests | `kit-test --timeout 600 --json` | Process exit and counts for .NET, Unity, failures, skips and cache reuse. Add `--no-cache` for current execution evidence. |
 | Group focused checks with project exclusions | `kit-test InventoryTests CheckoutTests --json` | Supply independent name patterns together so the runner can batch their Unity work. |
 | Run independent named Unity cases together | `kit-unity EditMode --exact Company.Tests.Inventory.Adds --exact Company.Tests.Inventory.Removes --timeout 600 --json` | Pass one `--exact` per full name to share a single editor launch. Check the XML names, counts and suite result. Positional names are regular expressions. |
@@ -18,7 +18,7 @@ Run project commands with the Unity checkout root as the working directory. Star
 | Await an active run | `kit-unity status --wait --json` | The checkout’s final summary and exit code. |
 | Manage mirrors or stop a run | `kit-unity pool 2 --json`, `kit-unity kill --json`, `kit-test kill --json` | Pool paths and per-mirror or runner status. These commands change state. |
 | Inspect a source edit | `kit-sub --dry-run --json FILE OLD NEW` | Per-pair match counts. Pass each literal as a separate argument. To apply, repeat the command without the preview flags. |
-| Inspect generated project changes | `kit-csproj --dry-run --json NAME` | Paths that would be added or removed, and the reason for each skipped project. |
+| Inspect generated project changes | `kit-csproj --dry-run --json NAME` | Source paths in `added` and `removed`, assembly names in `references_added` and `references_removed` when references change, and the reason for each skipped project. |
 | Check and compile a branch | `kit-asm check --base REF --json`, `kit-asm compile --base REF --json` | Findings, compiled assemblies, errors and missing compiler response files. A partial compile returns 1 and `status=incomplete`. |
 | Inspect assembly-reference changes | `kit-asm normalize-refs guid --base REF --json` | Each affected file and its old/new reference values. Add `--apply` to write that conversion. |
 | Check the open editor after an edit | `kit-wait mark --json`, then edit, then `kit-wait --timeout 60 --json` | Compile outcome, timeout or compiler errors. For independent readers of the same log, pass the returned byte offset with `--from`. |

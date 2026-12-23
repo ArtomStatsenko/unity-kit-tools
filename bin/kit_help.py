@@ -33,7 +33,8 @@ ROOTS = {
     'kit-test': '''kit-test — Run EditMode tests via .NET or Unity.
 
 SELECT TESTS
-  kit-test                 Tests affected by this branch
+  quick                    Quick check of changed types and their descendants
+  kit-test                 Thorough check including transitive dependencies and assets
   affected                 Only changed test asm and direct dependents
   affected --transitive    Include indirect dependents as well
   --all                    All known EditMode tests (Integration excluded)
@@ -47,7 +48,7 @@ CHOOSE EXECUTION
   --net                    .NET only; no Unity fallback
   --no-cache               Bypass saved test verdicts
   --json                   Structured result for a test run
-  --details                Show per-asm diagnostics and grouped failed tests
+  --details                Show assembly routes in plans or diagnostics and grouped failures in runs
   --progress=jsonl         Stream live run events on stderr
 
 EXCLUDE TESTS
@@ -61,7 +62,7 @@ EXCLUDE TESTS
   ! Only affected asm use Unity (or --net) and bypass verdicts and learning.
 
 PREVIEW & CONTROL
-  --plan [--json]          Preview routing; run nothing
+  --plan [--details | --json]  Summarize test count and routing without running tests
   --report [NAME …] [--json]  Recorded failures, stacks and compile errors
   status [--json]          Inspect this checkout's current run
   kill [--json]            Stop this checkout's run
@@ -149,7 +150,7 @@ BEFORE YOU RUN
 
 EXIT CODES
   0 done    1 findings / skipped edits / usage    2 compile errors''',
-    'kit-csproj': '''kit-csproj — Synchronize existing Unity .csproj Compile lists.
+    'kit-csproj': '''kit-csproj — Synchronize Unity .csproj sources and local project references.
 
 SELECT Asm
   kit-csproj [--dry-run [--json]] [NAME …]
@@ -158,11 +159,12 @@ SELECT Asm
 WHAT CHANGES
   Adds missing .cs entries; removes deleted or moved entries.
   Ownership follows .asmdef / .asmref in Assets/ and embedded Packages/.
+  Adds and removes local ProjectReference entries using .asmdef names or GUIDs.
   ! This command writes .csproj files. Review the diff.
   --dry-run previews changes without writing; --json requires --dry-run.
 
 LIMITATIONS
-  Does not create projects, update references, or regenerate the solution.
+  Leaves external references, DLLs and the solution to Unity.
   Asm without a .csproj are reported; open Unity to generate them.
 
 EXIT CODES
@@ -249,6 +251,13 @@ TOPICS = {
                      'Cannot mix with a platform, names, namespaces, asm, categories or --names.\nDirect kit-unity does not read .kit-test-ignore.\nExit codes are the same as a normal kit-unity test run.'),
     },
     'kit-test': {
+        'quick': ('[--base REF] [--plan] [--no-cache] [--net] [--json]',
+                  'Quick check of changed fixtures and fixtures using changed types or their descendants.',
+                  'Uses the .NET SDK to resolve direct references and inheritance. Asset changes do not widen selection.\n'
+                  'If analysis is unavailable, whole dependent asm are selected instead.\n'
+                  'Indirect calls, DI and reflection may be missed. Run kit-test for a thorough branch check.\n'
+                  '--plan --json lists selected fixtures in scope.fixtures before exclusions.\n'
+                  'Cannot combine with --unity, --all, --failed, --report, names or namespaces.'),
         'affected': ('[--transitive] [--base REF] [--plan] [--no-cache] [--net | --unity] [--json]',
                      'Run EditMode tests in changed asm and their direct dependents.',
                      'Uses the same Git base and changed asm detection as kit-asm check. Asset changes do not widen selection.\n'
@@ -268,9 +277,10 @@ TOPICS = {
         '--failed': ('[--net] [--plan]', 'Rerun recorded test/fixture failures in this checkout.',
                      '--net   .NET only, without Unity fallback.\n--plan  Preview routing; run nothing.\nThe project ignore list applies. Cannot combine with --unity.\nExit 4 when no recorded tests remain; non-test failures can still fail the run.'),
         '--code-only': ('[options]', 'Alias for kit-test affected --transitive.', 'See kit-test affected --help.'),
-        '--plan': ('[--code-only | --all | NAME … | -n NS | --failed] [--net | --unity] [--json]',
-                   'Preview cache, .NET and Unity routing without executing tests.',
-                   'Use kit-test affected --plan to preview the code-affected scope.\nRequires an existing compiler/template setup. Keeps previous results.\n--json outputs the plan as JSON.\n--unity does not combine with named selection, --failed or --net.\nOnly asm with excluded tests bypass result caching and routing learning.'),
+        '--plan': ('[--code-only | --all | NAME … | -n NS | --failed] [--net | --unity] [--details | --json]',
+                   'Summarize the selected test count, cache, .NET and Unity routing on one line.',
+                   'The estimate includes cached cases and omits ignored tests. JSON reports counts.estimated_tests or null if unknown.\n'
+                   'Use kit-test quick --plan for a quick check or kit-test affected --plan for changed asm and direct dependents.\nRequires an existing compiler/template setup. Runs no tests and keeps previous results.\n--details shows assembly names and routes. --json outputs the full plan as JSON.\n--unity does not combine with named selection, --failed or --net.\nOnly asm with excluded tests bypass result caching and routing learning.'),
         '--unity': ('[--all] [--base REF] [--no-cache]', 'Run selected branch/full-scope asm in Unity only.',
                     'Cannot combine with names, --failed or --net. Cached verdicts can answer a run.\n--no-cache bypasses verdict reuse. .kit-test-ignore still applies.'),
         '--net': ('[--all | NAME … | -n NS | --failed]', 'Run selected asm on .NET only.',
@@ -308,7 +318,7 @@ def capabilities(tool):
                      'notes': notes.splitlines()}
               for name, (usage, purpose, notes) in TOPICS.get(tool, {}).items()}
     usage = {
-        'kit-test': 'kit-test [affected | --all | NAME ... | -n NS | --failed] [options] | status | kill | ignore [options]',
+        'kit-test': 'kit-test [quick | affected | --all | NAME ... | -n NS | --failed] [options] | status | kill | ignore [options]',
         'kit-unity': 'kit-unity [EditMode|PlayMode] [NAME ...] [options] | report | log | status | kill | pool K',
         'kit-asm': 'kit-asm COMMAND [options] [ASM ...]',
         'kit-csproj': 'kit-csproj [--dry-run [--json]] [NAME ...]',

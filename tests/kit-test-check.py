@@ -432,6 +432,11 @@ with tempfile.TemporaryDirectory() as root, patch.object(graph.prune, "MIRROR"):
     graph.pool_size()
     graph.say = say
     expect("mirrors: a pressure warning on the default two suggests one fewer, not the default", [line for line in said if "GT_MIRRORS=1 runs fewer" in line] != [], True)
+    said.clear()
+    with (patch.dict(graph.RUN, {"compact_plan": True}), patch.dict(os.environ, {"GT_MIRRORS": "2"}),
+          patch.object(graph, "say", said.append), patch.object(graph, "free_mirrors", return_value=(1, 3))):
+        graph.pool_size.cache_clear()
+        expect("compact plan keeps the editor budget without printing pool notices", (graph.pool_size(), said), (2, []))
     os.makedirs(f"{root}/m-2/Logs/.run.lock")
     graph.pressure = lambda: (1, 50)
     graph.pool_size.cache_clear()
@@ -761,6 +766,19 @@ for args_, catalog_, verdicts_, ignore_, expected in [
     expect("JSON plan route counts", (plan["counts"]["on_net"], plan["counts"]["unity_runs"]), expected[:2])
     expect("JSON plan route mode", plan["assemblies"][0]["routes"][0]["mode"], expected[2])
     expect("JSON plan exclusions", plan["exclusions"], ["N.ATests.T"] if ignore_ else [])
+    expect("estimate from source when no catalog is available", plan["counts"].get("estimated_tests"), 0 if ignore_ else 1)
+
+# A cached assembly counts once, including cases with identical display names. Removed fixtures do not count.
+catalog = {"N.ATests": {"asm": "A", "tests": ["N.ATests.T"]},
+           "N.BTests": {"asm": "B", "tests": ["N.BTests.T(1)", "N.BTests.T(2)"], "copies": {"N.BTests.T(1)": 3}},
+           "N.RemovedTests": {"asm": "B", "tests": ["N.RemovedTests.T"]}}
+for flags in (["--json"], []):
+    code, ran, calls, output = run_main(["--plan", *flags], {"A": None, "B": None}, ["A", "B"], catalog,
+                                       branch=["A", "B"], ignore="N.BTests.T(2)\n",
+                                       verdicts={"key-A": {"asm": "A", "failed": [], "cases": 7}})
+    estimate = json.loads(output)["counts"].get("estimated_tests") if flags else "≈10 tests" in output
+    expect("branch estimate includes cached cases and respects exclusions", (code, ran, calls, estimate),
+           (0, [], [], 10 if flags else True))
 
 # The same name selection and exclusions apply to every assembly in a combined editor run.
 for cold in (True, False):
@@ -1359,6 +1377,29 @@ for options, expected_assemblies in (([], ["Direct", "Old"]), (["--direct"], ["D
     plan = json.loads(output)
     expect(f"affected {options} plans only the selected assemblies",
            (code, ran, calls, [item["name"] for item in plan["assemblies"]]), (0, [], [], expected_assemblies))
+    expect("affected estimate follows selected assemblies", plan["counts"].get("estimated_tests"), len(expected_assemblies))
+
+with patch.multiple(graph.prune, OURS={}, DEPS={},
+                    branch_changes=lambda base: ([f"{graph.prune.REPO}/src/Old/Old.cs"], "branch")):
+    sources = {"Old": [source("OldTests"), source("OtherTests")], "Direct": None}
+    catalog = old | {"N.OtherTests": {"asm": "Old", "tests": ["N.OtherTests.T"]},
+                     "N.DirectTests": {"asm": "Direct", "tests": ["N.DirectTests.T"]}}
+    with patch("kit_types.pick", return_value={"Old": ["N.OldTests"]}):
+        code, ran, calls, output = run_main(["quick", "--plan", "--json"], sources, list(sources),
+                                            catalog, deps={"Direct": ["Old"]})
+        expect("type plan names selected fixtures", (code, ran, calls, json.loads(output)["scope"]["fixtures"]),
+               (0, [], [], ["N.OldTests"]))
+        expect("quick estimate excludes unrelated fixtures", json.loads(output)["counts"].get("estimated_tests"), 1)
+        code, _, calls, _ = run_main(["quick"], sources, list(sources), catalog,
+                                     deps={"Direct": ["Old"]}, ignore="N.OtherTests\n")
+        expect("type selection restricts Unity discovery", (code, calls), (0, [("-a Old", ["N.OldTests.T"])]))
+    with patch("kit_types.pick", side_effect=OSError("no dotnet")):
+        code, _, _, output = run_main(["quick", "--plan", "--json"], sources, list(sources),
+                                      catalog, deps={"Direct": ["Old"]})
+        plan = json.loads(output)
+        expect("unavailable type analysis falls back visibly", (code, "fallback" in plan["scope"]["label"],
+               [item["name"] for item in plan["assemblies"]]), (0, True, ["Direct", "Old"]))
+        expect("quick fallback estimates whole assemblies", plan["counts"].get("estimated_tests"), 3)
 
 # All from the cache: a name pattern that picks only a fixture not here (another branch's) matched nothing: 4.
 code, _, _, _ = run_main(["N.RemovedTests"], {"Old": None}, ["Old"], old | {"N.RemovedTests": {"asm": "Old", "tests": ["N.RemovedTests.T"]}},
@@ -1767,14 +1808,29 @@ with tempfile.TemporaryDirectory() as root:
         graph.prune.template_root, graph.prune.recompile = old_template, old_recompile
     expect("plan setup: missing Bee template exits without refresh", ("--plan" in result, refreshes), (True, []))
 
-# --plan: where each assembly would run, and nothing runs — no .NET batch, no Unity run, the last run's failures kept.
+# --plan: one line by default, assembly routes on request, and no changes to the recorded failures.
 keep = {}
-code, ran, calls, out = run_main(["--all", "--no-cache", "--plan"], sources3, list(sources3), three,
-                                 fixtures={"N.OldTests": 0, "N.NewTests": 0, "N.MidTests": 2}, keep=keep, last_failed="test\tN.X.T\n")
-expect("--plan: nothing ran, each assembly told where it goes, the verdict line last, --failed's list kept",
-       (code, ran, calls, "Mid" in out and ".NET 1 fixture" in out, out.strip().splitlines()[-1].startswith("✓ plan"), keep["last_failed"]),
-       (0, [], [], True, True, "test\tN.X.T\n"))
-code, ran, calls, out = run_main(["--all", "--unity", "--plan"], {"A": None, "B": None}, ["A", "B"],
+last_failed = "test\tN.X.T\n"
+summary_line = ("✓ plan · ≈3 tests · 0 test asm cached · 1 on .NET · 1 Unity run"
+                " · a .NET failure would go to a second Unity run · nothing ran")
+catalog = three | {"N.AwayTests": {"asm": "Old", "tests": ["N.AwayTests.T"]}}
+for flags in ([], ["--details"], ["--net"]):
+    with patch.object(graph, "say", print):
+        code, ran, calls, out = run_main(["--all", "--no-cache", "--plan", *flags], sources3, list(sources3), catalog,
+                                         fixtures={"N.OldTests": 0, "N.NewTests": 0, "N.MidTests": 2},
+                                         keep=keep, last_failed=last_failed)
+    expect(f"--plan {flags}: no execution and previous failures kept", (code, ran, calls, keep["last_failed"]),
+           (0, [], [], last_failed))
+    if flags == ["--details"]:
+        expect("--plan --details: assembly routing and summary",
+               ("1 fixture outside checkout" in out, "Mid" in out and ".NET 1 fixture" in out, out.splitlines()[-1]),
+               (True, True, summary_line))
+    elif flags == ["--net"]:
+        expect("--plan --net: no fallback", out.splitlines(),
+               ["✓ plan · ≈3 tests · 0 test asm cached · 3 on .NET · no Unity run · nothing ran"])
+    else:
+        expect("--plan: only the summary", out.splitlines(), [summary_line])
+code, ran, calls, out = run_main(["--all", "--unity", "--plan", "--details"], {"A": None, "B": None}, ["A", "B"],
                                  {"N.ATests": {"asm": "A", "tests": ["N.ATests.T"], "sec": 1}, "N.BTests": {"asm": "B", "tests": ["N.BTests.T"], "sec": 1}},
                                  verdicts={"key-B": {"asm": "B", "at": 1, "failed": [], "cases": 1}})
 expect("--plan --unity: A whole in Unity, B from the cache, nothing ran",

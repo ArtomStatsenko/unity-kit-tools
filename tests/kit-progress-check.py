@@ -3,6 +3,8 @@ import io
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -53,10 +55,18 @@ with tempfile.TemporaryDirectory() as tmp:
             original = termios.tcgetattr(slave)[3] & mode_flags
             env = dict(os.environ, TERM="xterm")
             env.pop("NO_COLOR", None)
-            sync_selected = "➤ 8. Sync C# projects".encode()
+            asm_selected = "➤ 2. Assemblies".encode()
+            sync_selected = "➤ 3. Sync C# projects".encode()
             for steps, command, expected_code, expected_output in (
-                ([(b"Q  Quit", b"7")], b"kit-test affected", 1, b"ProjectVersion.txt"),
-                ([(b"Q  Quit", b"\x1b[A"), (sync_selected, b"\r")], b"kit-csproj", 0, b"\033[1;36m" + sync_selected),
+                ([(b"Q  Quit", b"1"), (b"Quick check", b"\r")], b"kit-test quick", 1, b"ProjectVersion.txt"),
+                ([(b"Q  Quit", b"1"), (b"0  Back", b"1")], b"kit-test quick", 1, b"ProjectVersion.txt"),
+                ([(b"Q  Quit", b"1"), (b"Thorough check", b"2")], b"kit-test\r\n", 1, b"ProjectVersion.txt"),
+                ([(b"Q  Quit", b"1"), (b"Preview test plan", b"3")], b"kit-test --plan", 1, b"ProjectVersion.txt"),
+                ([(b"Q  Quit", b"2"), (b"0  Back", b"\r")], b"kit-asm check", 1, b"ProjectVersion.txt"),
+                ([(b"Q  Quit", b"2"), (b"0  Back", b"0\x1b[B"), (sync_selected, b"\r")],
+                 b"kit-csproj", 0, b"\033[1;36m" + sync_selected),
+                ([(b"Q  Quit", b"2"), (b"Esc / 0  Back", b"\x1b"), (asm_selected, b"3")],
+                 b"kit-csproj", 0, b"\033[1;36m" + asm_selected),
             ):
                 with subprocess.Popen([sys.executable, str(BIN / "kit")], cwd=tmp, env=env,
                                       stdin=slave, stdout=slave, stderr=slave) as menu:
@@ -77,6 +87,39 @@ with tempfile.TemporaryDirectory() as tmp:
                             menu.kill()
             assert 'Compile Include="Assets/Added.cs"' in project.read_text(encoding="utf-8")
             assert termios.tcgetattr(slave)[3] & mode_flags == original
+
+            files = {
+                "ProjectSettings/ProjectVersion.txt": "m_EditorVersion: 6000.0.1f1\n",
+                "Editor/Data/Resources/Scripting/DotNetSdkRoslyn/csc.dll": "",
+                "Library/Bee/artifacts/Editor.dag/Menu.rsp": '-r:"/example/nunit.framework.dll"\n',
+                "Assets/Menu.asmdef": json.dumps({"name": "Menu", "includePlatforms": ["Editor"]}),
+                "Assets/Added.cs": "class MenuTests\n{\n    [Test]\n    public void Check() {}\n}\n",
+                "tools/git": '#!/bin/sh\nif [ "$*" = "add --renormalize ." ]; then sleep 0.4; fi\nexec "$PLAN_GIT" "$@"\n',
+            }
+            for file, content in files.items():
+                path = root / file
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+            (root / "tools/git").chmod(0o755)
+            env.update(UT_UNITY=str(root / "Editor/Unity"), KIT_CACHE_DIR=str(root / "cache"),
+                       PLAN_GIT=shutil.which("git"), PATH=str(root / "tools") + os.pathsep + env["PATH"])
+            command = [sys.executable, str(BIN / "kit-test"), "--plan", "--all", "--net"]
+            subprocess.run(command, cwd=tmp, env=env, stdout=slave, stderr=slave, check=True, timeout=10)
+            output = b""
+            while select.select([master], [], [], 0)[0]:
+                output += os.read(master, 8192)
+            assert len(set(re.findall(rb"\x1b\[36m(.{3})\x1b\[0m Check cache", output))) >= 2, output
+            completed = [output.index(b"\x1b[32m" + "✓".encode() + b"\x1b[0m " + phase)
+                         for phase in (b"Read asmdefs", b"Select tests", b"Check cache", b"Estimate tests", b"plan")]
+            assert completed == sorted(completed), output
+            plain = subprocess.run(command, cwd=tmp, env=env, capture_output=True, text=True, check=True, timeout=10)
+            assert plain.stdout.splitlines() == [
+                "✓ plan · ≈1 test · 0 test asm cached · 1 on .NET · no Unity run · nothing ran"
+            ], plain.stdout
+            structured = subprocess.run([*command, "--json"], cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=slave,
+                                        text=True, check=True, timeout=10)
+            assert json.loads(structured.stdout)["counts"]["estimated_tests"] == 1
+            assert not (root / "Library/kit-test").exists()
         finally:
             os.close(master)
             os.close(slave)

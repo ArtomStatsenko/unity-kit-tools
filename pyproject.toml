@@ -28,7 +28,7 @@ packages = ["kit_tools"]
 package-dir = {kit_tools = "bin"}
 
 [tool.setuptools.package-data]
-kit_tools = ["RequiredUsings.cs", "kit", "kit-test", "kit-unity", "kit-asm", "kit-csproj", "kit-wait", "kit-sub"]
+kit_tools = ["RequiredUsings.cs", "TypeSelection.cs", "kit", "kit-test", "kit-unity", "kit-asm", "kit-csproj", "kit-wait", "kit-sub"]
 
 [tool.setuptools.data-files]
 "share/zsh/site-functions" = ["completions/_kit_tools"]

@@ -5,6 +5,8 @@ import importlib.util
 import io
 import json
 import os
+from pathlib import Path
+import tempfile
 from unittest.mock import patch
 
 path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "kit-test")
@@ -24,6 +26,18 @@ assert payload["execution"] is False
 assert payload["exclusions"] == ["N.Tests.Known"]
 assert payload["assemblies"][1]["routes"] == [{"engine": "unity", "mode": "whole"}]
 assert payload["unity_runs"][0]["groups"][0]["mode"] == "name"
+
+# Assemblies with exclusions are not learned. Only a complete, recent first wave can replace their catalog.
+with tempfile.TemporaryDirectory() as tmp, patch.object(graph, "OUT", tmp):
+    path = Path(tmp, "unity-1.1.xml")
+    path.write_text("""<test-run><test-suite type="Assembly" name="A.dll" testcasecount="4">
+        <test-case fullname="N.Tests.T(1)"/><test-case fullname="N.Tests.T(2)"/>
+        <test-case fullname="N.Other.T"/></test-suite></test-run>""")
+    assert graph.filtered_plan_counts({"A": (1, 0)}, lambda test: test.startswith("N.Tests.")) == {"A": 2}
+    assert graph.filtered_plan_counts({"A": (1, path.stat().st_mtime + 1)}, bool) == {}
+    assert graph.filtered_plan_counts({"A": (2, 0)}, bool) == {}
+    path.write_text("<test-run>")
+    assert graph.filtered_plan_counts({"A": (1, 0)}, bool) == {}
 
 
 with patch.object(graph.threading, "Timer", side_effect=AssertionError("plan started a timer")):

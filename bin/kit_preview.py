@@ -39,6 +39,8 @@ def _read_key(prompt, *, arrows=False):
                 if not select.select([fd], [], [], 0.1)[0]:
                     break
                 sequence += os.read(fd, 1)
+            if not sequence:
+                return "\x1b"
             return {b"[A": "up", b"[B": "down", b"OA": "up", b"OB": "down"}.get(sequence, "unknown")
         if key and not arrows and select.select([fd], [], [], 0)[0]:
             return "unknown"

@@ -35,19 +35,19 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
     for path, text in files.items():
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_text(text, encoding='utf-8')
-    owned = csproj.owned_files(tmp)
+    owned, refs = csproj.project_inputs(tmp)
     assert owned == {
         'Acme.Runtime': {'Assets/Runtime/R.cs', 'Assets/Routed/Extra.cs'},
         'Other.Runtime': {'Assets/Runtime/Nested/N.cs'},
         'Example.Tests': {'Packages/com.example.embedded/Tests/T.cs'},
     }, owned
     Path('Acme.Runtime.csproj').write_bytes(b'\xef\xbb\xbf<Project>\r\n  <Compile Include="Assets\\Runtime\\R.cs" />\r\n</Project>\r\n')
-    result = csproj.sync('Acme.Runtime.csproj', owned['Acme.Runtime'])
-    assert result == (1, 0), result
+    result = csproj.sync(tmp, 'Acme.Runtime', owned['Acme.Runtime'], refs, False)
+    assert result['added'] == ['Assets/Routed/Extra.cs'] and not result['removed'], result
     text = Path('Acme.Runtime.csproj').read_bytes()
     assert b'Assets\\Runtime\\R.cs' in text and b'Assets/Routed/Extra.cs' in text, text
     assert text.startswith(b'\xef\xbb\xbf') and text.count(b'\r\n') == 4, text
-    assert csproj.sync('Acme.Runtime.csproj', owned['Acme.Runtime']) == (0, 0)
+    assert not csproj.sync(tmp, 'Acme.Runtime', owned['Acme.Runtime'], refs, False)['added']
     try:
         csproj.main(['Runtime'])
         raise AssertionError('ambiguous suffix accepted')
@@ -57,7 +57,7 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
         assert csproj.main(['Acme.Runtime']) == 0
     Path('Packages/com.example.embedded/Tests/T.asmdef').write_text('{"name":"Acme.Runtime"}', encoding='utf-8')
     try:
-        csproj.owned_files(tmp)
+        csproj.project_inputs(tmp)
         raise AssertionError('duplicate assembly name accepted')
     except SystemExit as stop:
         assert 'duplicate asm name' in str(stop.code), stop
