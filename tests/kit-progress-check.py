@@ -103,7 +103,7 @@ with tempfile.TemporaryDirectory() as tmp:
             (root / "tools/git").chmod(0o755)
             env.update(UT_UNITY=str(root / "Editor/Unity"), KIT_CACHE_DIR=str(root / "cache"),
                        PLAN_GIT=shutil.which("git"), PATH=str(root / "tools") + os.pathsep + env["PATH"])
-            command = [sys.executable, str(BIN / "kit-test"), "--plan", "--all", "--net"]
+            command = [sys.executable, str(BIN / "kit-test"), "--plan", "--all"]
             subprocess.run(command, cwd=tmp, env=env, stdout=slave, stderr=slave, check=True, timeout=10)
             output = b""
             while select.select([master], [], [], 0)[0]:
@@ -112,6 +112,7 @@ with tempfile.TemporaryDirectory() as tmp:
             completed = [output.index(b"\x1b[32m" + "✓".encode() + b"\x1b[0m " + phase)
                          for phase in (b"Read asmdefs", b"Select tests", b"Check cache", b"Estimate tests", b"plan")]
             assert completed == sorted(completed), output
+            command.append("--net")
             plain = subprocess.run(command, cwd=tmp, env=env, capture_output=True, text=True, check=True, timeout=10)
             assert plain.stdout.splitlines() == [
                 "✓ plan · ≈1 test · 0 test asm cached · 1 on .NET · no Unity run · nothing ran"

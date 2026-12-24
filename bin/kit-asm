@@ -760,9 +760,13 @@ def file_sha(path):
         return None
     if os.name == "nt":
         return hashlib.sha256(open(path, "rb").read()).hexdigest()
-    seen = (path, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    seen = (path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     if seen not in SHAS:
-        SHAS[seen] = hashlib.sha256(open(path, "rb").read()).hexdigest()
+        with open(path, "rb") as stream:
+            digest = hashlib.sha256(stream.read()).hexdigest()
+            if os.path.samestat(info, os.fstat(stream.fileno())):
+                SHAS[seen] = digest
+            return digest
     return SHAS[seen]
 
 
@@ -782,20 +786,27 @@ def compile_inputs(flags, dotnet, compiler):
     return found + flags_key if flags_key is not None else None
 
 
+@functools.lru_cache(maxsize=4096)
+def flag_tokens(line):
+    return tuple(shlex.split(line))
+
+
 def flag_inputs(flags):
     found = []
     for line in flags:
         if line.lstrip().startswith("#"):
             continue  # a comment in a csc.rsp
         try:
-            tokens = shlex.split(line)
+            tokens = flag_tokens(line)
         except ValueError:
             return None
         for token in tokens:
             option, _, value = token.partition(":")
             if option[:1] in "-/" and option[1:].lower() in FILE_FLAGS and value and not re.search(r"[=;,]", value):
-                # by content, not by path: a reference rebuilt in this run's own folder is the same reference
-                path = os.path.realpath(os.path.join(BASE, value))
+                # stat and open follow symlinks, so the reference key only needs the target bytes.
+                path = os.path.join(BASE, value)
+                if os.name == "nt":
+                    path = os.path.realpath(path)
                 try:
                     sha = file_sha(path)
                 except OSError:

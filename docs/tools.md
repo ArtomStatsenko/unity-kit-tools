@@ -134,6 +134,9 @@ With no active ignore entries, the normal routing and verdict reuse described be
 
 The .NET graph builds assemblies in dependency order and retains builds in `Library/kit-test/`. Compiler inputs are content-keyed; an unrecognized input disables reuse for that compile. Engine DLL stubs let the host load assemblies, but engine-dependent behavior still needs Unity.
 
+To search for a fixture only in a known assembly, run `kit-test --net -a Company.Product.Tests ExampleTests`. The runner still validates the compilation cache for the selected test assembly and its dependencies.
+`kit-test --net ExampleTests` searches all candidate test assemblies for the simple name through the catalog and source text. Regex and qualified name selections also use parsed declarations.
+
 Whole-assembly verdicts include the contents of compiler inputs and local file packages. An unresolved compiler input disables verdict reuse for the assembly and its dependents. A case name shared by two assemblies stops the run with exit code 2 and both assembly names. A small sample of cached assemblies is rerun to check the cache. A failure observed only in Unity is retried once and reported as flaky if it passes; a failure reproduced on .NET is not run a third time just to obtain a pass.
 
 ### Exit codes
@@ -159,14 +162,20 @@ kit-unity PlayMode ExampleTests
 kit-unity -n Company.Product.Tests
 kit-unity -c Integration
 kit-unity -a Company.Product.Tests
+kit-unity EditMode -a Company.Product.Tests ExampleTests
+kit-unity EditMode --fixture Company.Product.Tests.ExampleTests
 kit-unity --names names.txt
 kit-unity --failed
 kit-unity --dry-run EditMode ExampleTests
 ```
 
-Names and namespaces are ORed; categories are ANDed with them. `Integration` is excluded unless explicitly selected. Whole-assembly selection (`-a`) cannot be combined with names, namespaces, or exact-name files. `--names FILE` reads full test names, one per line, without constructing a large regex. A whole-platform run needs `--all`. Direct `kit-unity` runs do not read `.kit-test-ignore`; use [`kit-test` exclusions](#persistent-test-exclusions) when that project-level list should apply.
+Names and namespaces are ORed; categories are ANDed with them. `Integration` is excluded unless explicitly selected. `-a` selects whole assemblies by itself or restricts positional names to those assemblies. With a compatible built-in Unity Test Framework, this combination also narrows EditMode test discovery. `--names FILE` reads full test names, one per line, without constructing a large regex. A whole-platform run needs `--all`. Direct `kit-unity` runs do not read `.kit-test-ignore`; use [`kit-test` exclusions](#persistent-test-exclusions) when that project-level list should apply.
+
+`--fixture` accepts a simple or fully qualified CLR type name for one EditMode fixture, including its generated test cases. With a compatible built-in test framework and a unique fixture type, discovery is restricted to its assembly. Ambiguous types, unresolved fixtures and unsupported frameworks use the ordinary name search.
 
 The pool is shared by a main checkout and its worktrees. A run chooses an available mirror nearest its source tree, subject to the editor cap. Initialize a mirror with a test run, then use `kit-unity pool K` while it is idle to create mirrors (2–8). To save a separate concurrency limit for this pool, use `kit-unity pool K --max-editors N` with N between 1 and K. For example, `kit-unity pool 3 --max-editors 3` allows three editors and `kit-unity pool 3 --max-editors 2` keeps the same mirrors with a limit of two. First imports and copies may be expensive.
+
+Before launching the Editor, `kit-unity` checks the Git snapshot and source entries again. If the source changes during synchronization, it retries on a fresh snapshot, with a bounded number of attempts. On local APFS, each mirror can reuse earlier byte comparisons when both files still have the same identity and change metadata. Other filesystems use byte comparison when needed.
 
 For large full EditMode runs, create a second mirror once with `kit-unity pool 2`, then run `kit-test --all --plan --json` to see how many editors will start. When the whole run uses Unity without cached results, the runner assigns expensive assemblies to individual workers and sends all remaining assemblies to the last worker. This includes newly discovered package tests. Measured assembly times guide later splits even with a project ignore file. In a plan group with `mode: "complement"`, the listed assemblies run on other workers. Each worker keeps its NUnit XML and any Performance Testing JSON in its own run directory. On macOS, pool creation uses independent copy-on-write files when the filesystem supports them.
 

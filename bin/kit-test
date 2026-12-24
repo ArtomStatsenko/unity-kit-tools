@@ -1590,7 +1590,7 @@ def as_pattern(name):
     return f"(?:{name}|{re.escape(name)})"
 
 
-def picked_by(regex, tests, info, catalog, declared=None, namespaces=()):
+def picked_by(regex, tests, info, catalog, declared=None, namespaces=(), *, plain_name=False):
     """The test assemblies a name pattern picks: one of the names Unity ran (the catalog), of the full names
     their sources declare (namespace.Class.Method, so Class.Method and a failure's name find theirs; declared:
     the regex for these), or the source text itself (a part of a name)."""
@@ -1604,7 +1604,8 @@ def picked_by(regex, tests, info, catalog, declared=None, namespaces=()):
             out.append(name)
             continue
         paths = prune.scripts(info[name]["dir"])
-        if (any(declared.search(test) for _, names in fixtures(paths, namespaces).values() for test in names)
+        # A plain identifier in a declared test name already occurs in its source. The parser joins tokens with dots.
+        if (not plain_name and any(declared.search(test) for _, names in fixtures(paths, namespaces).values() for test in names)
                 or any(regex.search(open(path, encoding="utf-8-sig", errors="ignore").read()) for path in paths)):
             out.append(name)
     return out
@@ -1883,7 +1884,7 @@ def scope(argv, info, catalog=None, rerun=None, *, quick=False):
         tests = picked_by(re.compile(pattern), edit_mode_tests(info), info, catalog or {}, re.compile("|".join([pattern] + bare)))
         return tests, pattern, f"{len(tests)} test asm with the last run's {len(rerun)} failures", False, net_only, []
     rest = [arg for arg in argv if arg not in ("--all", "--code-only", "--direct", "--net", "--no-cache", "--unity")]
-    namespaces = []
+    namespaces, assemblies = [], []
     while rest:
         arg = rest.pop(0)
         if arg == "--base":
@@ -1892,6 +1893,14 @@ def scope(argv, info, catalog=None, rerun=None, *, quick=False):
             base = rest.pop(0)
         elif arg.startswith("--base="):
             base = arg[len("--base="):]
+        elif arg in ("-a", "--assembly") or arg.startswith(("-a=", "--assembly=")):
+            option, equals, value = arg.partition("=")
+            if not equals and rest and not rest[0].startswith("-"):
+                value = rest.pop(0)
+            requested = kit_help.parts(value)
+            if not requested:
+                prune.die(f"{option} needs an assembly name")
+            assemblies.extend(requested)
         elif arg in ("-n", "--namespace") or arg.startswith(("-n=", "--namespace=")):
             if "=" not in arg and not rest:
                 prune.die(f"{arg} needs a namespace")
@@ -1902,19 +1911,29 @@ def scope(argv, info, catalog=None, rerun=None, *, quick=False):
             prune.die(f"unknown flag: {arg}")
         else:
             names += kit_help.parts(arg)
-    tests = edit_mode_tests(info)
+    if assemblies and (not net_only or everything or quick or code_only or "--unity" in argv):
+        prune.die("--assembly requires --net and cannot be combined with --all, quick or affected")
+    selection = {name: info[name] for name in dict.fromkeys(assemblies) if name in info} if assemblies else info
+    tests = edit_mode_tests(selection)
     if prune.DAG is None and catalog:
-        tests = sorted(set(tests) | {entry["asm"] for entry in catalog.values() if entry["asm"] in info
-                                     and info[entry["asm"]].get("d", {}).get("includePlatforms") == ["Editor"]})
+        tests = sorted(set(tests) | {entry["asm"] for entry in catalog.values() if entry["asm"] in selection
+                                     and selection[entry["asm"]].get("d", {}).get("includePlatforms") == ["Editor"]})
+    missing = sorted(set(assemblies) - set(tests))
+    if missing:
+        prune.die(f"not an EditMode test asm: {', '.join(missing)}")
     pattern = "|".join(map(as_pattern, names)) or None
     if (quick or code_only) and pattern:
         prune.die(f"{'quick' if quick else 'affected'} scope takes no test names or namespaces")
     if pattern:
-        # the sources declare a method without its arguments: N.FooTests.Bar(1) finds its assembly by N.FooTests.Bar
-        bare = [re.escape(without_instance(name)) for name in names if without_instance(name) != name]
-        tests = picked_by(re.compile(pattern), tests, info, catalog or {}, re.compile("|".join([pattern] + bare)),
-                          namespaces if len(namespaces) == len(names) else ())
+        if not assemblies:
+            # the sources declare a method without its arguments: N.FooTests.Bar(1) finds its assembly by N.FooTests.Bar
+            bare = [re.escape(without_instance(name)) for name in names if without_instance(name) != name]
+            tests = picked_by(re.compile(pattern), tests, selection, catalog or {}, re.compile("|".join([pattern] + bare)),
+                              namespaces if len(namespaces) == len(names) else (),
+                              plain_name=bool(net_only and len(names) == 1 and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", names[0])))
         return tests, pattern, f"{len(tests)} test asm with {', '.join(names)}", False, net_only, names
+    if assemblies:
+        return tests, None, f"{len(tests)} selected test asm", False, net_only, []
     if everything:
         return tests, None, f"every EditMode test asm ({len(tests)})", True, net_only, []
     changed, base_note = prune.branch_changes(base)
@@ -2661,6 +2680,8 @@ def graph_run(argv, json_to=None):
     os.environ["GT_RUN_ID"] = str(os.getpid())  # our kit-unity runs' wait marks: they do not hold back our own slots
     rerun, pending = None, []
     if "--failed" in argv:
+        if any(arg.partition("=")[0] in ("-a", "--assembly") for arg in argv):
+            prune.die("--assembly cannot be combined with --failed")
         argv = [arg for arg in argv if arg != "--failed"]
         recorded = recorded_failures()
         rerun = [(kind, name) for kind, name in recorded if kind in ("test", "fixture")]
@@ -2742,7 +2763,7 @@ def graph_run(argv, json_to=None):
     cacheable = [name for name in tests if name not in filtered]
     foreign_cacheable = [name for name in foreign if name not in filtered]
     keys, verdicts = {}, {}
-    if cacheable or foreign_cacheable:
+    if not net_only and (cacheable or foreign_cacheable):
         verdicts = read_json("verdicts.json")
         if verdicts or not pattern:
             keys = cache_keys(cacheable, info, file_shas(), foreign_cacheable)

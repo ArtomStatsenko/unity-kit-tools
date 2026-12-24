@@ -20,6 +20,8 @@ Assembly discovery covers `.asmdef` files in assets and embedded packages. A war
 
 Source inspection is an approximation of C# syntax. Conditional compilation, nested/generic fixtures, dynamically generated cases, and sources that need the editor can make static discovery incomplete. The runner uses Unity listing or a whole-assembly run where possible; a selected test that cannot be accounted for must not be treated as passed.
 
+`kit-unity --fixture` narrows EditMode discovery when the built-in test framework supports it and the CLR type resolves to one fixture. Regular name discovery handles ambiguous or unsupported selections.
+
 `Integration` is excluded by default. Pass the relevant category to `kit-unity` when those tests are required. An ignored/skipped test is not a passed test, even when its containing run succeeds.
 
 ## Persistent test exclusions
@@ -68,6 +70,8 @@ Project symlinks need particular care: their targets can be outside the checkout
 Mirroring requires disk space for project content and editor-generated data. A copy-on-write clone may be available on one filesystem and a full copy on another. Pool size multiplies the space and potential import work; six configured mirrors do not imply six simultaneous editors.
 
 Clean tracked source-file modification times may be normalized to their last commit so identical content does not trigger repeated imports across worktrees. Contents are unchanged; tools that use mtimes as workflow signals can still observe this mutation.
+
+Prelaunch verification checks the source tree and the synced inputs again and retries on observed changes. Verification scans the checkout sequentially. An external writer can still race the final scan, so keep inputs stable when repeatable test evidence matters.
 
 `kit-asm fix`, reference/using operations with `--apply`, `kit-csproj`, and `kit-sub` edit project files. Review changes and retain version-control backups. For `kit-sub` and `kit-csproj`, ordinary single-link POSIX targets use a same-directory replacement after a version check. Windows files and hard links are updated in place to preserve their access rules or link identity. An interrupted in-place write can leave partial content. A concurrent external writer can still race the last version check.
 

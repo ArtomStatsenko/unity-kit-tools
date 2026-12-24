@@ -96,7 +96,8 @@ case $tool in
       options=("$base" "$timeout" "${json[@]}" '--plan[summarize routing]' '--details[show assembly routes or run diagnostics]' '(--code-only)--all[all tests]'
                '(--all --failed --report -n --namespace)--code-only[tests affected by changed asm]'
                '--no-cache[bypass cached results]' '(--net --failed -n --namespace)--unity[run only in Unity]'
-               '(--unity)--net[run only on .NET]' '(--unity --code-only)--failed[rerun recorded failures]'
+               '(--unity)--net[run only on .NET]' '(--unity --code-only -a --assembly)--failed[rerun recorded failures]'
+               '(--all --code-only --failed --report --unity)*'{-a,--assembly}'=[limit .NET selection to asm]:asm:_sequence _kit_assemblies'
                '(--unity --code-only -n --namespace)'{-n,--namespace}'[select namespace]:namespace:')
       (( CURRENT == 2 )) && options+=('(--code-only)--report[show recorded failures]')
       (( CURRENT == 2 )) && args=('1:action or test:(quick affected ignore status kill)')
@@ -118,12 +119,13 @@ case $tool in
     else
       options=("${json[@]}" "$timeout" '--no-wait[exit when all mirrors are busy]' '--dry-run[preview Unity arguments]'
                '(--progress -q --quiet)--progress[show progress]' '(--progress -q --quiet)'{-q,--quiet}'[omit progress]'
-               '(--failed --exact)--all[all tests]' '(--all --exact --names -n --namespace -c --category -a --assembly 1)--failed[rerun failures]'
-               '(--exact --failed -n --namespace -a --assembly)--names=[read test names]:file:_files'
-               '(--exact --failed --names -a --assembly)*'{-n,--namespace}'=[select namespace]:namespace:'
+               '(--failed --exact --fixture)--all[all tests]' '(--all --exact --fixture --names -n --namespace -c --category -a --assembly 1)--failed[rerun failures]'
+               '(--exact --fixture --failed -n --namespace -a --assembly)--names=[read test names]:file:_files'
+               '(--exact --fixture --failed --names -a --assembly)*'{-n,--namespace}'=[select namespace]:namespace:'
                '(--failed)*'{-c,--category}'=[select category]:category:'
-               '(--exact --failed --names -n --namespace)*'{-a,--assembly}'=[select asm]:asm:_sequence _kit_assemblies')
-      [[ $usage == *--exact* ]] && options+=('(--all --failed --names -n --namespace -a --assembly)*--exact=[select one literal test case]:test name:')
+               '(--exact --fixture --failed --names -n --namespace)*'{-a,--assembly}'=[select asm]:asm:_sequence _kit_assemblies')
+      [[ $usage == *--exact* ]] && options+=('(--all --failed --fixture --names -n --namespace -a --assembly)*--exact=[select one literal test case]:test name:')
+      [[ $usage == *--fixture* ]] && options+=('(--all --failed --exact --names -n --namespace -a --assembly)--fixture=[select CLR fixture in EditMode]:fixture type:')
       if (( ${words[(I)--failed]} )); then
         args=()
       elif (( CURRENT == 2 )); then

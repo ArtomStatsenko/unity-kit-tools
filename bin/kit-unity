@@ -5,8 +5,9 @@
   kit-unity [EditMode|PlayMode] --all          every test (Integration excluded)
   kit-unity --failed                         last failures from this checkout
   kit-unity --exact FULL_NAME                one literal test case; repeat to select several
+  kit-unity --fixture CLR_NAME              one CLR fixture in EditMode; fallback to name search
   kit-unity --names FILE                     exact test names, one per line
-  kit-unity -a ASM                           whole test asm
+  kit-unity -a ASM [NAME ...]                whole test asm or named tests in it
   kit-unity report [platform] [name ...]     last failures, messages and stacks
   kit-unity log [platform] [--errors]        last log path or compile errors
   kit-unity status [--wait]                  current pool runs / await this run
@@ -21,7 +22,7 @@
 
 Names and namespaces OR; categories AND with them. Names are regexes, or their
 literal form when needed; comma separates names except inside parameter lists.
--a does not mix with names, -n, --names or --failed. Integration tests are excluded
+-a can restrict positional names to the selected asm. Integration tests are excluded
 unless -c Integration is explicit. A whole run requires --all.
 Direct kit-unity runs do not read .kit-test-ignore; use kit-test for project-level
 persistent exclusions (including kit-test --unity --all).
@@ -51,6 +52,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import uuid
 import xml.etree.ElementTree as ET
@@ -142,7 +144,7 @@ class Options:
     def __init__(self, argv):
         self.command = self.platform = ''
         self.names, self.namespaces, self.assemblies, self.categories = [], [], [], []
-        self.names_file = ''
+        self.names_file = self.fixture = ''
         self.exact = []
         self.timeout, self.pool_size = 0, 0
         self.max_editors = None
@@ -166,6 +168,11 @@ class Options:
                 if not name.strip() or len(name.splitlines()) != 1 or name != name.rstrip('\r\n'):
                     die('--exact needs one full test name per argument')
                 self.exact.append(name)
+            elif key == '--fixture':
+                name = value()
+                if self.fixture or not re.fullmatch(r'[^\W\d]\w*(?:`[1-9]\d*)?(?:[.+][^\W\d]\w*(?:`[1-9]\d*)?)*', name):
+                    die('--fixture needs one simple or qualified CLR type name')
+                self.fixture = name
             elif key == '--names':
                 self.names_file = value()
                 if not Path(self.names_file).is_file():
@@ -208,6 +215,9 @@ class Options:
             die('--max-editors K requires pool N with 1 <= K <= N')
         if self.exact and (self.command or self.names or self.names_file or self.namespaces or self.assemblies or self.all):
             die('--exact selects literal test cases and cannot be combined with another name or asm selection')
+        if self.fixture and (self.command or self.platform == 'PlayMode' or self.names or self.namespaces
+                             or self.assemblies or self.names_file or self.exact or self.all):
+            die('--fixture selects one CLR fixture in EditMode and cannot be combined with another scope')
         if self.command in ('status', 'kill', 'pool', 'report', 'log'):
             if self.dry_run: die(f"{self.command} doesn't support --dry-run")
             if self.command in ('status', 'kill', 'pool') and self.has_scope():
@@ -224,7 +234,7 @@ class Options:
         if self.until_done and self.command != 'status': die('--wait goes with status: kit-unity status --wait')
 
     def has_scope(self):
-        return bool(self.platform or self.names or self.namespaces or self.assemblies or self.categories or self.names_file)
+        return bool(self.platform or self.names or self.namespaces or self.assemblies or self.categories or self.names_file or self.fixture)
 
 
 class Scope:
@@ -244,8 +254,8 @@ class Scope:
             if not names:
                 return
         if options.assemblies:
-            if names or options.namespaces or options.names_file or options.command == 'failed':
-                die("-a runs whole asm: it doesn't mix with names, -n, --names or --failed")
+            if options.namespaces or options.names_file or options.command == 'failed':
+                die("-a doesn't mix with -n, --names or --failed")
             self.assembly_names = ';'.join(options.assemblies)
             self.filter = 'asm ' + ','.join(options.assemblies)
         if options.exact or options.names_file or options.command == 'failed':
@@ -255,7 +265,10 @@ class Scope:
             self.ordered = list(dict.fromkeys(row for row in rows if row.strip()))
             if not self.ordered: die('the test names file is empty')
             self.filter = f'{len(self.ordered)} exact names' if options.exact else f'{len(self.ordered)} names from {Path(options.names_file).name}' if options.names_file else f'{len(self.ordered)} failed last time'
-        elif not options.assemblies:
+        elif options.fixture:
+            self.filter = f'fixture {options.fixture}'
+            self.unity_filter = name_pattern(re.sub(r'`[1-9]\d*', '', options.fixture))
+        elif names or not options.assemblies:
             picks, excludes, labels = [], [], []
             for name in names:
                 labels.append(name)
@@ -270,7 +283,7 @@ class Scope:
                 labels.append(pattern)
                 picks.append(pattern)
                 self.pairs.append(('-n ' + namespace, pattern))
-            self.filter = ';'.join(labels)
+            self.filter = ' · '.join(filter(None, (self.filter, ';'.join(labels))))
             self.unity_filter = (picks[0] if len(picks) == 1 else '|'.join('(?:' + p + ')' for p in picks)) if picks else ''
             self.unity_filter = ';'.join(filter(None, [self.unity_filter, *excludes]))
         # kit-test supplies its project ignore/selection filter for every Unity wave, including retries.
@@ -317,8 +330,12 @@ def remove(path):
 
 
 def snapshot(src):
+    return snapshot_with_stamp(src)[0]
+
+
+def snapshot_with_stamp(src):
     index = git(src, 'rev-parse', '--git-path', 'index')
-    if index.returncode: return ''
+    if index.returncode: return '', ''
     index_path = Path(index.stdout.strip())
     if not index_path.is_absolute(): index_path = src / index_path
     cache = Path(platform.cache_path('kit-unity')) / platform.project_key(src) / 'snapshot'
@@ -327,12 +344,22 @@ def snapshot(src):
         fields = read(cache).split()
         if (len(fields) == 2 and fields[0] == stamp and re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', fields[1])
                 and not git(src, 'cat-file', '-e', fields[1] + '^{tree}').returncode):
-            return fields[1]
+            return fields[1], stamp
     tree = build_snapshot(src, index_path)
     if tree and stamp:
         with contextlib.suppress(OSError):
             atomic_text(cache, stamp + ' ' + tree)
-    return tree
+    return tree, stamp
+
+
+def checkout_dirty(src, tree, stamp):
+    if tree and stamp:
+        head = git(src, 'rev-parse', '--verify', 'HEAD^{tree}')
+        if not head.returncode:
+            if tree != head.stdout.strip(): return True
+            staged = git(src, 'diff-index', '--cached', '--quiet', 'HEAD', '--')
+            if staged.returncode in (0, 1): return staged.returncode == 1
+    return bool(git(src, '--no-optional-locks', 'status', '--porcelain').stdout.strip())
 
 
 def snapshot_stamp(src, index_path):
@@ -443,6 +470,74 @@ def same_content(source, target):
             if not a: return True
 
 
+def entry_version(info):
+    return [info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def reliable_ctime(info):
+    return os.name != 'nt' and info.st_ctime_ns % 1_000_000_000 != 0
+
+
+def local_apfs_devices():
+    if sys.platform != 'darwin': return set()
+    try:
+        mounted = checked_process(['/sbin/mount', '-t', 'apfs'])
+    except OSError:
+        return set()
+    devices = set()
+    if not mounted.returncode:
+        for line in mounted.stdout.splitlines():
+            device, _, mount = line.partition(' on ')
+            if device.startswith('/dev/disk') and 'local' in mount.rpartition(' (apfs, ')[2].rstrip(')').split(', '):
+                with contextlib.suppress(OSError):
+                    devices.add(os.stat(device).st_rdev)
+    return devices
+
+
+class MirrorComparisons:
+    def __init__(self, src, mirror):
+        self.src = str(src)
+        self.path = mirror / 'Logs' / 'equal-files-v1.json'
+        self.devices = local_apfs_devices()
+        self.previous, self.current = {}, {}
+        if self.devices:
+            try:
+                record = json.loads(self.path.read_text(encoding='utf-8'))
+                if record['src'] == self.src and isinstance(record['files'], dict):
+                    self.previous = record['files']
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
+
+    def supports(self, *entries):
+        return all(info.st_dev in self.devices and reliable_ctime(info) for info in entries)
+
+    def equal(self, key, source, target, source_info, target_info):
+        if not self.supports(source_info, target_info):
+            return same_content(source, target)
+        pair = [entry_version(source_info), entry_version(target_info)]
+        if self.previous.get(key) == pair:
+            self.current[key] = pair
+            return True
+        equal = same_content(source, target)
+        if equal and pair == [entry_version(source.lstat()), entry_version(target.lstat())]:
+            self.current[key] = pair
+        return equal
+
+    def save(self):
+        if self.devices and self.current != self.previous:
+            with contextlib.suppress(OSError):
+                atomic_text(self.path, json.dumps({'src': self.src, 'files': self.current}, separators=(',', ':')))
+
+
+def content_digest(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            check_stop()
+            digest.update(chunk)
+    return digest.digest()
+
+
 if sys.platform == 'darwin':
     import ctypes
     _clonefile = ctypes.CDLL('/usr/lib/libSystem.B.dylib').clonefile
@@ -471,7 +566,9 @@ FILTER_SOURCE = Path('UnityEngine.TestRunner/TestRunner/RuntimeTestRunnerFilter.
 
 
 TREE_SOURCE = Path('UnityEditor.TestRunner/TestRun/Tasks/BuildTestTreeTask.cs')
+SETTINGS_SOURCE = Path('UnityEditor.TestRunner/Api/ExecutionSettings.cs')
 TREE_BUILD = '            var buildSettings = UnityTestAssemblyBuilder.GetNUnitTestBuilderSettings(m_TestPlatform);'
+TREE_RESULT = '            testJobData.testTree = testList;'
 SCOPED_DISCOVERY = """            var scope = Environment.GetEnvironmentVariable("KIT_UNITY_DISCOVERY_ASSEMBLIES");
             var filters = testJobData.executionSettings.filters;
             if (m_TestPlatform == TestPlatform.EditMode && !String.IsNullOrEmpty(scope) && filters?.Length == 1
@@ -491,6 +588,81 @@ SCOPED_DISCOVERY = """            var scope = Environment.GetEnvironmentVariable
                 var selected = assemblies.Where(a => candidates.Contains(a.GetName().Name)).ToArray();
                 if (selected.Length > 0)
                     assemblies = selected;
+            }
+"""
+
+
+CLR_FIXTURE_FILTER = """        internal static Type KitFixtureType;
+
+        internal static Type ResolveKitFixture(System.Reflection.Assembly[] assemblies, string name)
+        {
+            Type match = null;
+            try
+            {
+                foreach (var assembly in assemblies)
+                    foreach (var type in assembly.GetTypes())
+                    {
+                        if (!type.IsClass || type.IsAbstract || (type.Name != name && type.FullName != name)) continue;
+                        if (match != null) return null;
+                        match = type;
+                    }
+            }
+            catch (Exception error) when (error is System.Reflection.ReflectionTypeLoadException
+                || error is TypeLoadException || error is System.IO.IOException || error is NotSupportedException)
+            {
+                return null;
+            }
+            return match;
+        }
+
+        private static bool IsKitFixture(ITest test, Type fixture)
+        {
+            if (!(test is TestFixture)) return false;
+            var type = test.TypeInfo?.Type;
+            return type == fixture || (type?.IsGenericType == true && type.GetGenericTypeDefinition() == fixture);
+        }
+
+        internal static bool ContainsKitFixture(ITest test, Type fixture)
+        {
+            return IsKitFixture(test, fixture) || test.Tests.Any(child => ContainsKitFixture(child, fixture));
+        }
+
+        private sealed class ClrFixtureFilter : FullNameFilter
+        {
+            private readonly Type fixture;
+
+            internal ClrFixtureFilter(Type fixture) : base(fixture.FullName) { this.fixture = fixture; }
+
+            public override bool Match(ITest test)
+            {
+                for (var node = test; node != null; node = node.Parent)
+                    if (node is TestFixture) return IsKitFixture(node, fixture);
+                return false;
+            }
+        }
+
+"""
+
+CLR_TREE_START = """            var fixtureName = Environment.GetEnvironmentVariable("KIT_UNITY_CLR_FIXTURE");
+            var fixture = m_TestPlatform == TestPlatform.EditMode && !String.IsNullOrEmpty(fixtureName)
+                ? KitFixture.ResolveKitFixture(assemblies, fixtureName) : null;
+            var availableAssemblies = assemblies;
+            if (fixture != null) assemblies = new[] { fixture.Assembly };
+            NUnit.Framework.Interfaces.ITest testList;
+            while (true)
+            {
+"""
+
+CLR_TREE_END = """                if (fixture == null || KitFixture.ContainsKitFixture(testList, fixture)) break;
+                // A unique CLR type can still be absent from the NUnit fixture tree.
+                assemblies = availableAssemblies;
+                fixture = null;
+            }
+            if (fixture != null)
+            {
+                KitFixture.KitFixtureType = fixture;
+                testJobData.testFilter = testJobData.executionSettings.BuildNUnitFilter();
+                UnityEngine.Debug.Log("kit-unity CLR fixture: " + fixture.FullName);
             }
 """
 
@@ -594,6 +766,18 @@ def assembly_first_framework(src, mirror, editor, requested):
         tree = (builtin / TREE_SOURCE).read_text(encoding='utf-8-sig')
         if tree.count(TREE_BUILD) == 1:
             patches[TREE_SOURCE] = tree.replace(TREE_BUILD, SCOPED_DISCOVERY + TREE_BUILD)
+            settings = builtin / SETTINGS_SOURCE
+            if (tree.count(TREE_RESULT) == 1 and tree.count('var testList = enumerator.Current;') == 1 and source.count(method) == 1
+                    and settings.is_file() and 'internal ITestFilter BuildNUnitFilter()' in settings.read_text(encoding='utf-8-sig')):
+                start, end = tree.index(TREE_BUILD), tree.index(TREE_RESULT)
+                build = tree[start:end].replace('var testList = enumerator.Current;', 'testList = enumerator.Current;')
+                if start < end and build != tree[start:end]:
+                    patches[TREE_SOURCE] = ('using KitFixture = UnityEngine.TestTools.TestRunner.GUI.RuntimeTestRunnerFilter;\n'
+                                            + tree[:start] + SCOPED_DISCOVERY + CLR_TREE_START
+                                            + textwrap.indent(build, '    ') + CLR_TREE_END + tree[end:])
+                    patches[FILTER_SOURCE] = modified.replace(method, CLR_FIXTURE_FILTER + method).replace(
+                        group, '            if (KitFixtureType == null)\n    ' + group
+                        + '\n            else filters.Add(new ClrFixtureFilter(KitFixtureType));')
     key = hashlib.sha256(str(builtin).encode() + revision + b'\0'.join(t.encode() for t in patches.values())).hexdigest()[:20]
     target = logs / ('kit-test-framework-' + key)
     if target.exists() or target.is_symlink():
@@ -641,7 +825,12 @@ def mirror_manifest(path, project, framework=None):
         return (json.dumps(manifest, indent=2, ensure_ascii=False) + '\n').encode()
 
 
-def sync_mirror(src, mirror, tree='', framework=None):
+def clear_mirror_stamp(mirror):
+    for marker in ('last-src', 'last-tree'):
+        with contextlib.suppress(FileNotFoundError): (mirror / 'Logs' / marker).unlink()
+
+
+def sync_mirror(src, mirror, tree='', framework=None, *, source_state=None):
     started = time.monotonic()
     held = read(mirror / 'Logs' / 'last-src')
     if held and held != str(src): print(f'sync    the mirror held {held} — copying what differs')
@@ -649,17 +838,28 @@ def sync_mirror(src, mirror, tree='', framework=None):
     delta = git(src, 'diff', '--name-only', '-z', '--no-renames', previous, tree) if previous and tree else None
     known = delta is not None and delta.returncode == 0
     differs = set(delta.stdout.split('\0')) if known else set()
-    listed = git(src, 'ls-tree', '-r', '-z', '--name-only', tree) if known else None
+    listed = git(src, 'ls-tree', '-r', '-z', '--name-only', tree) if tree and (known or source_state is not None) else None
     tracked = set(listed.stdout.split('\0')) if listed is not None and not listed.returncode else None
+    comparisons = MirrorComparisons(src, mirror)
     copied = 0
     next_stop_check = started
     packages_dir = Path('Packages')
 
     def sync_dir(source, target, relative=Path()):
         nonlocal copied, next_stop_check
+        if source_state is not None:
+            info = source.lstat()
+            if not relative.parts and stat.S_ISLNK(info.st_mode):
+                source_state[source] = (entry_version(info), None)
+                source = source.resolve(strict=True)
+                info = source.lstat()
+            if not stat.S_ISDIR(info.st_mode): raise FileNotFoundError(f'source directory changed: {source}')
         if target.is_symlink() or target.is_file(): remove(target)
         target.mkdir(parents=True, exist_ok=True)
         entries = {p.name: p for p in source.iterdir()}
+        if source_state is not None:
+            names = None if comparisons.supports(info) else set(entries)
+            source_state[source] = (entry_version(info), names)
         for destination in target.iterdir():
             child_relative = relative / destination.name
             if not excluded(child_relative) and destination.name not in entries:
@@ -671,7 +871,19 @@ def sync_mirror(src, mirror, tree='', framework=None):
                 next_stop_check = now + 0.1
             rel, destination = relative / name, target / name
             if excluded(rel): continue
-            if relative == packages_dir and (name == 'manifest.json' or framework and name == 'packages-lock.json') and source_path.is_file():
+            info = source_path.lstat()
+            mode = info.st_mode
+            key = rel.as_posix()
+            if source_state is not None and not stat.S_ISDIR(mode):
+                contents = None
+                if stat.S_ISREG(mode) and not comparisons.supports(info):
+                    contents = destination if tracked is not None and key in tracked else content_digest(source_path)
+                source_state[source_path] = (entry_version(info), contents)
+            if relative == packages_dir and (name == 'manifest.json' or framework and name == 'packages-lock.json') and (stat.S_ISREG(mode) or source_path.is_file()):
+                if source_state is not None:
+                    # Normalized manifests may read through symlinks and legitimately differ from the mirror.
+                    manifest_source = source_path.resolve() if stat.S_ISLNK(mode) else source_path
+                    source_state[manifest_source] = (entry_version(manifest_source.lstat()), content_digest(manifest_source))
                 manifest = mirror_manifest(source_path, src, framework)
                 if manifest is not None:
                     if destination.is_symlink() or not destination.is_file() or destination.read_bytes() != manifest:
@@ -679,23 +891,25 @@ def sync_mirror(src, mirror, tree='', framework=None):
                         destination.write_bytes(manifest)
                         copied += 1
                     continue
-            if source_path.is_symlink():
+            if stat.S_ISLNK(mode):
                 link = os.readlink(source_path)
                 if not destination.is_symlink() or os.readlink(destination) != link:
                     remove(destination)
                     destination.symlink_to(link, target_is_directory=source_path.is_dir())
                     copied += 1
-            elif source_path.is_dir():
+            elif stat.S_ISDIR(mode):
                 sync_dir(source_path, destination, rel)
-            elif source_path.is_file():
-                info = source_path.stat()
-                was = destination.stat() if destination.is_file() and not destination.is_symlink() else None
-                key = rel.as_posix()
+            elif stat.S_ISREG(mode):
+                try:
+                    was = destination.lstat()
+                    if not stat.S_ISREG(was.st_mode): was = None
+                except FileNotFoundError:
+                    was = None
                 compare = not known or tracked is None or key not in tracked or key in differs
                 changed = was is None or was.st_size != info.st_size or was.st_mtime_ns != info.st_mtime_ns
                 # A prior copy can deliberately have a newer mtime to trigger Unity's importer.
-                if (compare or changed) and was and was.st_size == info.st_size:
-                    changed = not same_content(source_path, destination)
+                if was and was.st_size == info.st_size and (compare or changed or comparisons.supports(info, was)):
+                    changed = not comparisons.equal(key, source_path, destination, info, was)
                 if changed:
                     remove(destination)
                     copy_content(source_path, destination)
@@ -705,10 +919,10 @@ def sync_mirror(src, mirror, tree='', framework=None):
                         os.utime(destination, ns=(now, now))
                     copied += 1
     # A cancelled or failed copy leaves a partial mirror; publish its identity only when complete.
-    for marker in ('last-src', 'last-tree'):
-        with contextlib.suppress(FileNotFoundError): (mirror / 'Logs' / marker).unlink()
+    clear_mirror_stamp(mirror)
     sync_dir(src, mirror)
     check_stop()
+    comparisons.save()
     if tree:
         write(mirror / 'Logs' / 'last-tree', tree)
     write(mirror / 'Logs' / 'last-src', src)
@@ -718,6 +932,44 @@ def sync_mirror(src, mirror, tree='', framework=None):
     else:
         print(phase_line('Sync mirror', count + ' copied'))
     return copied
+
+
+def source_is_current(source_state, *, metadata_only=False):
+    try:
+        for path, (version, contents) in source_state.items():
+            if entry_version(path.lstat()) != version:
+                return False
+            if isinstance(contents, set) and {entry.name for entry in path.iterdir()} != contents:
+                return False
+            if isinstance(contents, bytes) and content_digest(path) != contents:
+                return False
+            if (not metadata_only and isinstance(contents, Path)
+                    and (not stat.S_ISREG(contents.lstat().st_mode) or not same_content(path, contents))):
+                return False
+    except FileNotFoundError:
+        return False
+    check_stop()
+    return True
+
+
+def sync_current_mirror(src, mirror, prepare):
+    for attempt in range(3):
+        current = snapshot_with_stamp(src)
+        source_state = {}
+        verified = False
+        try:
+            framework = prepare(*current)
+            sync_mirror(src, mirror, current[0], framework, source_state=source_state)
+            verified = (source_is_current(source_state) and current == snapshot_with_stamp(src)
+                        and source_is_current(source_state, metadata_only=True))
+            if verified: return current[0], framework
+        except FileNotFoundError:
+            pass
+        finally:
+            if not verified: clear_mirror_stamp(mirror)
+        if attempt < 2:
+            print('→ source changed during synchronization · syncing again', flush=True)
+    die('source changed during synchronization · Editor was not started')
 
 
 def identity(pid):
@@ -1100,16 +1352,10 @@ class Run:
             with contextlib.suppress(FileNotFoundError): (self.run_dir / name).unlink()
         check_stop()
         self.acquire()
-        revision = git(self.src, 'rev-parse', '--short', 'HEAD').stdout.strip() or '?'
-        branch = git(self.src, 'branch', '--show-current').stdout.strip() or 'detached'
-        dirty = ' +dirty' if git(self.src, '--no-optional-locks', 'status', '--porcelain').stdout.strip() else ''
         label = f'{self.scope.platform}' + (f' · {self.scope.filter}' if self.scope.filter else '')
-        print(f'kit-unity · {label} · {branch} @ {revision}{dirty}', flush=True)
-        write(self.lock / 'label', f'{label} · {branch} @ {revision}{dirty}')
         log = self.run_dir / f'unity-{self.scope.platform}.log'
         results = self.run_dir / f'results-{self.scope.platform}.xml'
         write(self.lock / 'log', log)
-        self.board(dict(label=label, branch=f'{branch} @ {revision}{dirty}', phase='sync'))
         # An already synchronized checkout needs no Git-history walk. sync_mirror still compares
         # changed timestamps and Git-ignored inputs by content, including restored size/mtime.
         previous = read(self.mirror / 'Logs' / 'last-tree')
@@ -1118,14 +1364,24 @@ class Run:
         if changed_checkout and (self.mirror / 'Library').is_dir():
             dated = date_sources(self.src)
             if dated: print(f'mtime   ✓ {dated} files dated by their last commit')
-        requested = (os.environ.get('GT_RUN_ID') and self.scope.platform == 'EditMode' and self.scope.assembly_names
-                     and (self.scope.unity_filter or os.environ.get('GT_SELECTION_NET_CASES')))
-        try:
-            framework = assembly_first_framework(self.src, self.mirror, editor, requested)
-        except (OSError, ValueError) as error:
-            print(f'filter  · using the original Unity Test Framework ({error})')
-            framework = None
-        sync_mirror(self.src, self.mirror, self.tree, framework)
+        requested = (options.fixture or self.scope.platform == 'EditMode' and self.scope.assembly_names
+                     and (options.names or os.environ.get('GT_RUN_ID')
+                          and (self.scope.unity_filter or os.environ.get('GT_SELECTION_NET_CASES'))))
+        def prepare(tree, stamp):
+            nonlocal branch, revision, dirty
+            revision = git(self.src, 'rev-parse', '--short', 'HEAD').stdout.strip() or '?'
+            branch = git(self.src, 'branch', '--show-current').stdout.strip() or 'detached'
+            dirty = ' +dirty' if checkout_dirty(self.src, tree, stamp) else ''
+            print(f'kit-unity · {label} · {branch} @ {revision}{dirty}', flush=True)
+            write(self.lock / 'label', f'{label} · {branch} @ {revision}{dirty}')
+            self.board(dict(label=label, branch=f'{branch} @ {revision}{dirty}', phase='sync'))
+            try:
+                return assembly_first_framework(self.src, self.mirror, editor, requested)
+            except (OSError, ValueError) as error:
+                print(f'filter  · using the original Unity Test Framework ({error})')
+                return None
+        branch = revision = dirty = ''
+        self.tree, framework = sync_current_mirror(self.src, self.mirror, prepare)
         for path in (log, results):
             with contextlib.suppress(FileNotFoundError): path.unlink()
         ordered = self.run_dir / 'ordered-names.txt' if self.scope.ordered else None
@@ -1136,6 +1392,8 @@ class Run:
         discovery = self.scope.assembly_names if requested and framework and all(
             re.fullmatch(r'[\w.-]+', name) for name in self.options.assemblies) else ''
         env = dict(os.environ, KIT_UNITY_DISCOVERY_ASSEMBLIES=discovery,
+                   KIT_UNITY_CLR_FIXTURE=options.fixture if framework and not (os.environ.get('GT_TEST_FILTER')
+                                                                             or os.environ.get('GT_TEST_EXCLUDE')) else '',
                    KIT_UNITY_COMPLETED_CASES=os.environ.get("GT_SELECTION_NET_CASES", "") if discovery else "")
         self.child = subprocess.Popen(platform.command(editor, *args), cwd=self.mirror, env=env,
                                       stdout=sys.stderr if options.json else None)
@@ -1418,7 +1676,7 @@ def output_options(argv):
             skip = False
             continue
         key, equals, _ = arg.partition('=')
-        if key in ('-n', '--namespace', '-a', '--assembly', '-c', '--category', '--exact', '--names', '--timeout', '--max-editors', 'pool'):
+        if key in ('-n', '--namespace', '-a', '--assembly', '-c', '--category', '--exact', '--fixture', '--names', '--timeout', '--max-editors', 'pool'):
             skip = not equals
         if arg in ('status', 'kill', 'pool', 'report', 'log', '--failed') and not command:
             command = 'failed' if arg == '--failed' else arg

@@ -74,6 +74,8 @@ with tempfile.TemporaryDirectory(prefix='native-unity-check-') as directory:
     check(ut.git(collision_repo, 'show', collision_tree + ':ignored.cs').stdout == 'forced staged file', 'snapshot keeps explicitly staged ignored files')
     check((collision_repo / '.git' / 'index').read_bytes() == before_index, 'snapshot leaves the real index byte-for-byte unchanged')
     check(ut.git(collision_repo, 'show', ':tracked.cs').stdout == 'BBB', 'snapshot preserves staged bytes distinct from working bytes')
+    head_tree = ut.git(collision_repo, 'rev-parse', 'HEAD^{tree}').stdout.strip()
+    check(ut.checkout_dirty(collision_repo, head_tree, 'valid stamp'), 'a staged-only difference is still reported')
 
     with patch.dict(os.environ, {'KIT_CACHE_DIR': str(root / 'snapshot-cache')}):
         first = ut.snapshot(collision_repo)
@@ -130,6 +132,17 @@ sys.exit(int(os.environ.get('FAKE_EXIT', '0')))
     def options(*args): return ut.Options(args)
     scope = ut.Scope(options('A,B', '-n', 'Example.Tests'), results)
     check(scope.unity_filter == '(?:A)|(?:B)|(?:^Example\\.Tests\\.)', scope.unity_filter)
+    scoped = cli('EditMode', '-a', 'Example.Tests', 'SlotAddressesTests', '--dry-run', '--json')
+    argv = json.loads(scoped.stdout)['arguments']
+    check(scoped.returncode == 0 and argv[argv.index('-assemblyNames') + 1] == 'Example.Tests'
+          and argv[argv.index('-testFilter') + 1] == 'SlotAddressesTests', scoped.stdout)
+    fixture = cli('--fixture', 'Example.Tests.SlotAddressesTests', '--dry-run', '--json')
+    argv = json.loads(fixture.stdout)['arguments']
+    check(fixture.returncode == 0 and '-assemblyNames' not in argv
+          and argv[argv.index('-testFilter') + 1] == 'Example.Tests.SlotAddressesTests', fixture.stdout)
+    generic = ut.Scope(options('--fixture', 'Example.Tests.GenericTests`1'), results)
+    check(generic.unity_filter == 'Example.Tests.GenericTests', 'generic CLR fallback searches NUnit display names')
+    check(cli('PlayMode', '--fixture', 'SlotAddressesTests', '--dry-run').returncode == 1, 'CLR fixture requires EditMode')
     check(ut.name_pattern('Foo(1') == 'Foo\\(1', 'invalid regex is literal')
     check(ut.name_pattern('a;b') == r'a\x3Bb', 'semicolon stays within one filter')
     for pattern in (r'^a;b$', r'^a\;b$', r'^a\\;b$'):
@@ -164,7 +177,7 @@ sys.exit(int(os.environ.get('FAKE_EXIT', '0')))
     planned_list = Path(preview['arguments'][preview['arguments'].index('-orderedTestListFile') + 1])
     check(preview['ordered_names'] == ['N.F.Case(1, 2)'] and not planned_list.exists(), 'JSON preview describes the names without writing them')
     check('-automated' not in cli('--dry-run', '--progress', 'Pass').stdout, 'no automated events')
-    check(cli('--dry-run', '-a', 'A', 'Pass').returncode == 1, 'assembly + name rejected')
+    check(cli('--dry-run', '-a', 'A', '-n', 'Example').returncode == 1, 'assembly + namespace rejected')
     check(cli('--dry-run', '--names', str(root / 'missing')).returncode == 1, 'missing names file rejected')
     check(cli('EditMode').returncode == 1, 'whole run requires --all')
 
@@ -174,7 +187,8 @@ sys.exit(int(os.environ.get('FAKE_EXIT', '0')))
     check(answer.returncode == 0 and '✓ 1/1 passed\n' in answer.stdout, answer.stdout + answer.stderr)
     check('unity   ' not in answer.stdout and answer.stdout.splitlines()[-1].startswith('Total · '), 'redirected runs show only permanent output')
     check((mirror / 'Assets' / 'A.cs').read_text() == 'AAA', 'source copied')
-    check(not (mirror / 'Logs' / 'last-tree').exists(), 'fresh mirror copies files without hashing a redundant tree')
+    check((mirror / 'Logs' / 'last-tree').read_text().strip() == ut.snapshot(source),
+          'fresh mirror records the verified source tree before Editor startup')
     check(not (mirror / 'Logs' / '.run.lock').exists() and not (results / '.source.lock').exists(), 'locks released')
     check(json.loads((root / 'board.json').read_text())['exit'] == 0, 'board final exit')
     check(cli('status', '--wait').returncode == 0, 'wait returns saved summary')
@@ -324,6 +338,14 @@ sys.exit(int(os.environ.get('FAKE_EXIT', '0')))
         ut.sync_mirror(source, mirror, framework=staged)
         assert json.loads((mirror / 'Packages/manifest.json').read_text())['dependencies'][framework] == 'file:' + staged.as_posix()
         assert json.loads(manifest.read_text())['dependencies'] == deps
+        runtime.write_text(original + '        private static FullNameFilter OptimizedGroupFilter(string s)\n')
+        task.write_text(ut.TREE_BUILD + '\n            var testList = enumerator.Current;\n' + ut.TREE_RESULT)
+        settings = builtin / ut.SETTINGS_SOURCE
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text('        internal ITestFilter BuildNUnitFilter()')
+        clr = ut.assembly_first_framework(source, mirror, 'editor', True)
+        assert clr != staged and 'new ClrFixtureFilter(KitFixtureType)' in (clr / ut.FILTER_SOURCE).read_text()
+        assert 'KitFixture.ContainsKitFixture(testList, fixture)' in (clr / ut.TREE_SOURCE).read_text()
         runtime.write_text('a different framework implementation')
         assert ut.assembly_first_framework(source, mirror, 'editor', True) is None
         runtime.write_text(original)
@@ -345,6 +367,108 @@ sys.exit(int(os.environ.get('FAKE_EXIT', '0')))
     check(next(phases) == 'running', 'truncated log resets progress')
     ut.sync_mirror(source, mirror, '')
     check(not (mirror / 'Logs' / 'last-tree').exists(), 'unknown snapshot invalidates previous known-tree marker')
+
+    # A source edit after synchronization must invalidate the snapshot before Editor starts.
+    race_mirror = root / 'race-mirror'
+    raced = source / 'Assets' / 'A.cs'
+    sync = ut.sync_mirror
+    attempts = []
+    def edit_after_sync(*args, **kwargs):
+        result = sync(*args, **kwargs)
+        attempts.append(result)
+        if len(attempts) == 1:
+            stamp = raced.stat().st_mtime_ns
+            raced.write_text('CCC')
+            os.utime(raced, ns=(stamp, stamp))
+            generated_stamp = generated.stat().st_mtime_ns
+            generated.write_text('ZZZ')
+            os.utime(generated, ns=(generated_stamp, generated_stamp))
+        return result
+    with patch.object(ut, 'sync_mirror', side_effect=edit_after_sync):
+        ut.sync_current_mirror(source, race_mirror, lambda *_: None)
+    check(len(attempts) == 2 and (race_mirror / 'Assets' / 'A.cs').read_text() == 'CCC'
+          and (race_mirror / 'Assets' / 'Generated.cs').read_text() == 'ZZZ', 'retry synchronizes late tracked and ignored edits')
+
+    verify_source = ut.source_is_current
+    def edit_after_validation(*args, **kwargs):
+        verified = verify_source(*args, **kwargs)
+        if verified and generated.read_text() == 'ZZZ':
+            stamp = generated.stat().st_mtime_ns
+            generated.write_text('YYY')
+            os.utime(generated, ns=(stamp, stamp))
+        return verified
+    with patch.object(ut, 'source_is_current', side_effect=edit_after_validation):
+        ut.sync_current_mirror(source, race_mirror, lambda *_: None)
+    check((race_mirror / 'Assets' / 'Generated.cs').read_text() == 'YYY',
+          'the handoff rechecks ignored files after verifying the Git snapshot')
+
+    def keep_editing_ignored(*args, **kwargs):
+        copied = sync(*args, **kwargs)
+        stamp = generated.stat().st_mtime_ns
+        generated.write_text('YYY' if generated.read_text() == 'ZZZ' else 'ZZZ')
+        os.utime(generated, ns=(stamp, stamp))
+        return copied
+    with patch.object(ut, 'sync_mirror', side_effect=keep_editing_ignored) as unstable:
+        try:
+            ut.sync_current_mirror(source, race_mirror, lambda *_: None)
+        except ValueError as error:
+            check('Editor was not started' in str(error) and unstable.call_count == 3
+                  and not (race_mirror / 'Logs' / 'last-tree').exists(), 'continuing ignored edits prevent Editor launch')
+        else:
+            raise AssertionError('accepted a mirror while ignored source was changing')
+
+    normalized = root / 'normalized'
+    normalized.mkdir()
+    (normalized / '.gitattributes').write_text('Tracked.cs text\n')
+    normalized_source = normalized / 'Tracked.cs'
+    normalized_source.write_bytes(b'a\r\nb\n')
+    for command in (['init', '-q'], ['add', '.'], ['commit', '-qm', 'normalized text']):
+        subprocess.run(['git', '-C', str(normalized), *command], env=commit_env, check=True)
+    normalized_mirror = root / 'normalized-mirror'
+    with patch.object(ut, 'local_apfs_devices', return_value=set()):
+        normalized_tree, _ = ut.sync_current_mirror(normalized, normalized_mirror, lambda *_: None)
+        stamp = normalized_source.stat().st_mtime_ns
+        normalized_source.write_bytes(b'a\nb\r\n')
+        os.utime(normalized_source, ns=(stamp, stamp))
+        check(ut.snapshot(normalized) == normalized_tree, 'Git normalizes the edited line endings to the same tree')
+        ut.sync_current_mirror(normalized, normalized_mirror, lambda *_: None)
+    check((normalized_mirror / 'Tracked.cs').read_bytes() == b'a\nb\r\n', 'the mirror checks bytes hidden by Git normalization')
+
+    if os.name == 'posix':
+        source_alias = root / 'source-alias'
+        source_alias.symlink_to(source, target_is_directory=True)
+        alias_mirror = root / 'alias-mirror'
+        ut.sync_current_mirror(source_alias, alias_mirror, lambda *_: None)
+        check((alias_mirror / 'Assets' / 'A.cs').read_text() == 'CCC', 'a symlink to the checkout remains a valid source')
+
+        # On a filesystem with reliable ctime, changing the mirror bytes invalidates equality even if mtime is restored.
+        mirrored_race = race_mirror / 'Assets' / 'A.cs'
+        stamp = mirrored_race.stat().st_mtime_ns
+        with patch.object(ut, 'local_apfs_devices', return_value={raced.stat().st_dev, mirrored_race.stat().st_dev}):
+            ut.sync_current_mirror(source, race_mirror, lambda *_: None)
+            mirrored_race.write_text('OLD')
+            os.utime(mirrored_race, ns=(stamp, stamp))
+            ut.sync_current_mirror(source, race_mirror, lambda *_: None)
+        check(mirrored_race.read_text() == 'CCC', 'cached mirror equality invalidates when the destination changes')
+
+        original_manifest = manifest.read_bytes()
+        target = root / 'external-manifest.json'
+        target.write_text(json.dumps({'dependencies': {'external': 'file:../../before'}}))
+        manifest.unlink()
+        manifest.symlink_to(target)
+        def edit_link_target(*args, **kwargs):
+            copied = sync(*args, **kwargs)
+            if 'before' in target.read_text():
+                target.write_text(json.dumps({'dependencies': {'external': 'file:../../after'}}))
+            return copied
+        try:
+            with patch.object(ut, 'sync_mirror', side_effect=edit_link_target):
+                ut.sync_current_mirror(source, race_mirror, lambda *_: None)
+            mirrored = json.loads((race_mirror / 'Packages/manifest.json').read_text())['dependencies']['external']
+            check(Path(mirrored[5:]).name == 'after', 'sync verifies the contents read through the manifest link')
+        finally:
+            manifest.unlink()
+            manifest.write_bytes(original_manifest)
 
     (mirror / 'Assets' / 'deleted.cs').write_text('stale')
     (mirror / 'Library').mkdir(exist_ok=True)

@@ -97,6 +97,16 @@ with tempfile.TemporaryDirectory() as root:
         test.prune.CSC_VERSIONS.clear()
         test.compile_node("A"); test.compile_node("A")
         check("kit-test a compiler that does not say its version is never cached", count[0], 16)
+        if os.name != "nt":
+            alias = f"{root}/alias.dll"
+            flags = [f'-r:"{alias}"']
+            os.symlink(dep, alias)
+            check("reference alias has the same content key", test.prune.flag_inputs(flags),
+                  test.prune.flag_inputs([f'-r:"{dep}"']))
+            previous = test.prune.flag_inputs(flags)
+            os.unlink(alias)
+            os.symlink(analyzer, alias)
+            check("retargeting a reference alias invalidates its key", test.prune.flag_inputs(flags) != previous, True)
     test.OUT = old["OUT"]
     test.prune.rsp_lines, test.link, test.subprocess.run, test.prune.BASE, test.prune.CSC = old_rsp, old_link, old_run, old_base, old_csc
 

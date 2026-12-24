@@ -677,6 +677,7 @@ def run_main(argv, sources, rsp, catalog={}, verdicts={}, red={}, branch=None, u
                 assert allow_missing_template, "a named cold run must import only in the mirror"
             graph.prune.setup = cold_setup
         def file_shas():
+            assert "--net" not in argv, "--net does not use verdict keys"
             assert set(info) - set(graph.RUN.get("filtered_assemblies", ())), "no cacheable assemblies to index"
             return {}
 
@@ -907,6 +908,15 @@ expect("passing .NET retry keeps an outstanding compile failure red", (code, ran
 code, ran, _, _ = run_main(["--net", "--all"], {"X": None, "Y": None}, ["X", "Y"],
                            verdicts={"key-X": {"asm": "X", "at": 1, "failed": ["N.XTests.T"], "cases": 1}}, red={"N.XTests.T": "Failed"})
 expect("--net: no cache — X, red in the cache, runs on .NET beside the fresh Y and fails the run", (code, ran), (2, ["X", "Y"]))
+code, ran, _, _ = run_main(["--net", "-a", "X", "SharedTests"],
+                           {"X": source("SharedTests"), "Y": source("SharedTests")}, ["X", "Y"])
+expect("--net: a named test is searched only in the selected assembly", (code, ran), (0, ["X"]))
+code, ran, _, _ = run_main(["--net", "-a", "X", "NameGeneratedByNUnit"], {"X": source("SharedTests")}, ["X"])
+expect("--net: an explicit assembly still runs when only runtime names could match", (code, ran), (4, ["X"]))
+code, ran, _, _ = run_main(["--net", "SharedTests"],
+                           {"X": source("SharedTests"), "Y": source("OtherTests").replace("void T", "void AlsoMatchesSharedTests")},
+                           ["X", "Y"])
+expect("--net: a simple name still finds matching methods in other assemblies", (code, sorted(ran)), (0, ["X", "Y"]))
 
 # A test assembly new on the branch has no rsp in the template: not built on .NET, Unity runs it whole,
 # with --all and with the branch's scope — its failure fails the run.

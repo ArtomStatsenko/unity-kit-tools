@@ -40,6 +40,7 @@ SELECT TESTS
   --all                    All known EditMode tests (Integration excluded)
   NAME …                   Test / fixture name regexes, ORed
   -n, --namespace NS       Namespace and children; comma-separated
+  -a, --assembly ASM       Restrict --net to named asm; can combine with NAME
   --base REF               Branch base (or KIT_BASE, then branch.<name>.kitBase)
   --failed                 Rerun recorded failures
 
@@ -78,9 +79,10 @@ SELECT TESTS
   --all                    Whole platform (Integration excluded)
   NAME …                   Name regexes; commas separate names, not case arguments
   -n, --namespace NS       Namespace and children; ORed with names
-  -a, --assembly ASM       Whole asm; no names, -n, --names or --failed
+  -a, --assembly ASM       Whole asm, or restrict positional names to it
   -c, --category CATEGORY  Category filter; ANDed with names
   --exact FULL_NAME        One literal test case; repeat for several cases
+  --fixture CLR_NAME       Unique CLR fixture in EditMode, with name-search fallback
   --names FILE             Exact full test names, one per line
   --failed                 Recorded failures; cannot mix with a scope
 
@@ -247,6 +249,9 @@ TOPICS = {
                  '--all  Stop recorded runs throughout this project\'s pool.\n! Sends stop requests to owned runs; does not launch a test run.\nExit 0 done; 1 usage / ownership failure.'),
         'pool': ('K [--max-editors N] [--json]', 'Create 2–8 disposable mirrors from an initialized primary mirror.',
                  'K  Requested pool size, from 2 through 8.\n--max-editors N  Save a local limit from 1 to K for kit-test and kit-unity. UT_MAX_EDITORS overrides it.\nExample: kit-unity pool 3 --max-editors 3\n! Copies project/import data and needs disk space.\nExit 0 done; 1 usage / busy / unsafe mirror.'),
+        '--fixture': ('CLR_NAME [EditMode] [-c CATEGORY]', 'Run one fixture by its simple or qualified CLR type name.',
+                      'Use a simple or fully qualified CLR type name. A compatible Unity Test Framework narrows discovery.\n'
+                      'Unresolved or ambiguous types use the ordinary name search.'),
         '--failed': ('', 'Rerun this checkout\'s recorded failures on their recorded platform.',
                      'Cannot mix with a platform, names, namespaces, asm, categories or --names.\nDirect kit-unity does not read .kit-test-ignore.\nExit codes are the same as a normal kit-unity test run.'),
     },
@@ -283,7 +288,8 @@ TOPICS = {
                    'Use kit-test quick --plan for a quick check or kit-test affected --plan for changed asm and direct dependents.\nRequires an existing compiler/template setup. Runs no tests and keeps previous results.\n--details shows assembly names and routes. --json outputs the full plan as JSON.\n--unity does not combine with named selection, --failed or --net.\nOnly asm with excluded tests bypass result caching and routing learning.'),
         '--unity': ('[--all] [--base REF] [--no-cache]', 'Run selected branch/full-scope asm in Unity only.',
                     'Cannot combine with names, --failed or --net. Cached verdicts can answer a run.\n--no-cache bypasses verdict reuse. .kit-test-ignore still applies.'),
-        '--net': ('[--all | NAME … | -n NS | --failed]', 'Run selected asm on .NET only.',
+        '--net': ('[--all | [--assembly ASM] [NAME … | -n NS] | --failed]', 'Run selected asm on .NET only.',
+                  '--assembly restricts selection to the named asm and accepts a positional test filter.\n'
                   'No Unity fallback and no result-verdict reuse. The project ignore list applies.\n[UnityTest] cases are listed in the Unity tail.\nAssemblies unavailable to the .NET compiler fail rather than silently passing.'),
     },
     'kit-wait': {
@@ -330,7 +336,7 @@ def capabilities(tool):
         'kit-unity': ['report [EditMode|PlayMode] [NAME ...] --json',
                       'log [EditMode|PlayMode] [--errors] --json', 'status [--wait] --json',
                       'kill [--all] --json', 'pool K [--max-editors N] --json', '[scope] --dry-run --json',
-                      '[EditMode|PlayMode] [NAME ... | --exact FULL_NAME | --names FILE | --all] --json', '--failed --json'],
+                      '[EditMode|PlayMode] [NAME ... | --exact FULL_NAME | --fixture CLR_NAME | --names FILE | --all] --json', '--failed --json'],
         'kit-asm': [f'{name} {usage}'.replace('[--json]', '--json')
                     for name, (usage, _, _) in TOPICS['kit-asm'].items()],
         'kit-wait': ['[mark] [--focus] [--timeout SEC] [--from BYTE] --json'],
