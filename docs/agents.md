@@ -23,7 +23,7 @@ Run project commands with the Unity checkout root as the working directory. Star
 | Inspect assembly-reference changes | `kit-asm normalize-refs guid --base REF --json` | Each affected file and its old/new reference values. Add `--apply` to write that conversion. |
 | Check the open editor after an edit | `kit-wait mark --json`, then edit, then `kit-wait --timeout 60 --json` | Compile outcome, timeout or compiler errors. For independent readers of the same log, pass the returned byte offset with `--from`. |
 
-`kit-test` honors the project's `.kit-test-ignore`; direct `kit-unity` runs do not read it. A first learning run can use both engines. In the mixed runner, a cached case and a provisional .NET result have separate counters. With `--net`, inspect `unity_tail` for tests that still need Unity.
+`kit-test` honors the shared `$GIT_COMMON_DIR/info/kit-test-ignore`; direct `kit-unity` runs do not read it. A first learning run can use both engines. In the mixed runner, a cached case and a provisional .NET result have separate counters. With `--net`, inspect `unity_tail` for tests that still need Unity.
 
 ## Read the result
 

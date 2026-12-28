@@ -71,7 +71,7 @@ Names are regular expressions against full test names. Names and `-n` namespaces
 | `--timeout SEC` | Stop the run and its owned processes after the deadline. |
 | `status` / `kill` | Inspect or stop this checkout's run. |
 
-`kit-test quick --plan`, `kit-test affected --plan` and `kit-test --plan` show an approximate total after `.kit-test-ignore` exclusions, including cached cases. The estimate uses the local test catalog and saved Unity results. Without discovery data, a test method can stand in for several parameterized cases. New or changed tests may affect the actual total. With `--json`, `counts.estimated_tests` is a number or `null` when no estimate is available.
+`kit-test quick --plan`, `kit-test affected --plan` and `kit-test --plan` show an approximate total after applying test exclusions, including cached cases. The estimate uses the local test catalog and saved Unity results. Without discovery data, a test method can stand in for several parameterized cases. New or changed tests may affect the actual total. With `--json`, `counts.estimated_tests` is a number or `null` when no estimate is available.
 
 For a quick check, `kit-test quick` uses the .NET SDK's Roslyn libraries and the Editor's compiler settings to resolve current project sources. It checks whole fixtures, including setup and base classes. Static references can miss indirect calls through helpers, dependency injection, reflection and serialized data. Run `kit-test` for broader branch coverage. If analysis is unavailable, code was deleted or assembly definitions changed, the plan reports a fallback to whole dependent assemblies.
 
@@ -80,6 +80,10 @@ A fixture goes to .NET after compatible Unity/.NET listing and two clean .NET ru
 Fixtures with `[UnityTest]` run in Unity, including fixtures previously learned as .NET-compatible. With `--net`, the host lists `[UnityTest]` cases in the Unity tail.
 
 ### Persistent test exclusions
+
+All worktrees of a clone share `$GIT_COMMON_DIR/info/kit-test-ignore`. Run `git rev-parse --path-format=absolute --git-common-dir` to locate the common directory. The list stays local to that clone. Outside Git, the file is `.kit-test-ignore` in the Unity project root.
+
+When upgrading, move the old project-root `.kit-test-ignore` into the common directory as `info/kit-test-ignore`. If several lists exist, merge their entries and comments first. Git worktrees only read the shared file.
 
 From the Unity project root, add exclusions from the terminal:
 
@@ -93,7 +97,7 @@ kit-test ignore
 kit-test ignore -h
 ```
 
-`ignore NAME …` appends one or more literal full names to `.kit-test-ignore`, creating it when needed. `-r` / `--reason` is optional and writes a whole-line comment immediately above the new entries; one call gives that group a common reason. Make separate calls to give individual tests different reasons. Names already present are not duplicated or moved, and their existing comments are kept; a new reason does not replace an existing reason. `kit-test ignore` with no names prints the file and comments without creating it. These commands require the Unity project root, but no compiler template or running editor, and do not start tests or change the run board.
+`ignore NAME …` appends one or more literal full names to the ignore file, creating it when needed. `-r` / `--reason` is optional and writes a whole-line comment immediately above the new entries; one call gives that group a common reason. Make separate calls to give individual tests different reasons. Names already present are not duplicated or moved, and their existing comments are kept; a new reason does not replace an existing reason. `kit-test ignore` with no names prints the file and comments without creating it. These commands require the Unity project root, but no compiler template or running editor, and do not start tests or change the run board.
 
 `ignore --remove NAME …` deletes exact entries (all duplicate lines for those names), leaving the file in place. Missing removal targets are harmless; existing targets in the same call are removed. It does not carve exceptions out of a remaining fixture or namespace rule: remove that broader entry if it still covers the test.
 
@@ -171,7 +175,7 @@ kit-unity --failed
 kit-unity --dry-run EditMode ExampleTests
 ```
 
-Names and namespaces are ORed; categories are ANDed with them. `Integration` is excluded unless explicitly selected. `-a` selects whole assemblies by itself or restricts positional names to those assemblies. With a compatible built-in Unity Test Framework, this combination also narrows EditMode test discovery. `--names FILE` reads full test names, one per line, without constructing a large regex. A whole-platform run needs `--all`. Direct `kit-unity` runs do not read `.kit-test-ignore`; use [`kit-test` exclusions](#persistent-test-exclusions) when that project-level list should apply.
+Names and namespaces are ORed; categories are ANDed with them. `Integration` is excluded unless explicitly selected. `-a` selects whole assemblies by itself or restricts positional names to those assemblies. With a compatible built-in Unity Test Framework, this combination also narrows EditMode test discovery. `--names FILE` reads full test names, one per line, without constructing a large regex. A whole-platform run needs `--all`. Direct `kit-unity` runs do not read the ignore list. Use [`kit-test` exclusions](#persistent-test-exclusions) when that project-level list should apply.
 
 `--fixture` accepts a simple or fully qualified CLR type name for one EditMode fixture, including its generated test cases. With a compatible built-in test framework and a unique fixture type, discovery is restricted to its assembly. Ambiguous types, unresolved fixtures and unsupported frameworks use the ordinary name search.
 

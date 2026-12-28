@@ -15,7 +15,7 @@
   kit-test --plan [scope]     estimate selected tests and preview cache, .NET and Unity routing without running tests
   kit-test status | kill      this checkout's run in progress / stop it, as --timeout does (exit 143 for the run)
 
-  .kit-test-ignore            project-root file: full test, fixture or namespace names, one per line; # comments
+  kit-test ignore             exclusions shared by all Git worktrees of this clone
                               only asm with exclusions use Unity (or --net) and bypass verdicts and learning
 
   --base REF                  comparison base (or KIT_BASE, then branch.<name>.kitBase)
@@ -41,7 +41,8 @@ Changing a subset of a group keeps the old reason for its other names. Blank lin
 start a new group; leading comments are removed when their group loses all entries.
 Run these commands from the Unity project root; no editor/compiler setup or test run is needed.
 
-Persistent exclusions: .kit-test-ignore in the Unity project root, UTF-8, one literal full name per line:
+Persistent exclusions in $GIT_COMMON_DIR/info/kit-test-ignore (outside Git, .kit-test-ignore in the project root).
+UTF-8, one literal full name per line:
   Company.Tests.InventoryTests.KnownFailure
   Company.Tests.ParameterTests.Case(1,2)
   Company.Tests.LegacyTests
@@ -1621,8 +1622,19 @@ def ignore_names(text):
     return names
 
 
+def ignore_path(root):
+    """Use the same file and lock for the main checkout and every linked worktree."""
+    git = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                         cwd=root, capture_output=True, text=True, encoding="utf-8")
+    if git.returncode == 0:
+        return os.path.realpath(os.path.join(git.stdout.rstrip("\r\n"), "info", "kit-test-ignore"))
+    if os.path.lexists(os.path.join(root, ".git")):
+        prune.die(f"cannot locate shared test exclusions: {git.stderr.strip()}")
+    return os.path.realpath(os.path.join(root, ".kit-test-ignore"))
+
+
 def read_ignored_names(root):
-    path = os.path.join(root, ".kit-test-ignore")
+    path = ignore_path(root)
     try:
         with open(path, encoding="utf-8-sig") as stream:
             return ignore_names(stream.read())
@@ -1722,6 +1734,7 @@ def write_ignores(path, contents):
     """Replace only after the complete new file is on disk; leave the old file intact on failure."""
     temporary = None
     try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), prefix=".kit-test-ignore-", delete=False) as stream:
             temporary = stream.name
             if stream.write(contents) != len(contents):
@@ -1803,7 +1816,7 @@ def edit_ignores(argv, details=None):
         prune.die("--reason / --set-reason needs a nonempty single-line comment without control characters")
     if (comment is not None or args.remove) and not args.names:
         prune.die("--reason / --set-reason / --remove needs at least one exact ignore entry")
-    path = os.path.realpath(".kit-test-ignore")
+    path = ignore_path(os.getcwd())
     if details is not None:
         details.update(operation="list" if not args.names else "remove" if args.remove else "set_reason" if args.set_reason is not None else "add", changed=0)
     try:
@@ -1864,8 +1877,8 @@ def edit_ignores(argv, details=None):
             if details is not None:
                 details["entries"] = ignore_entries(contents)
     except (OSError, UnicodeError) as error:
-        prune.die(f"cannot update .kit-test-ignore: {error}")
-    print(f"{verb} {len(changed)} ignore entries in .kit-test-ignore")
+        prune.die(f"cannot update {path}: {error}")
+    print(f"{verb} {len(changed)} ignore entries in {path}")
     return 0
 
 
@@ -2707,7 +2720,7 @@ def graph_run(argv, json_to=None):
     filtered = assemblies_with_exclusions(exclusions, selected, exclusion_info, state["catalog"])
     RUN.update(filtered_assemblies=sorted(filtered), test_filter=pattern or "")
     if filtered:
-        label += " · .kit-test-ignore in " + (", ".join(sorted(filtered)) if SHOW_DETAILS or json_to is not None else f"{len(filtered)} asm")
+        label += " · test exclusions in " + (", ".join(sorted(filtered)) if SHOW_DETAILS or json_to is not None else f"{len(filtered)} asm")
     if net_only and exclusions:
         pattern = excluding(pattern, EXCLUDED)
     if cold_discovery and not pattern and not net_only:
@@ -3865,6 +3878,7 @@ def estimate_plan_tests(assemblies, catalog, info, present, cached_cases):
         if entry["asm"] in assemblies and present(fixture, entry):
             known[entry["asm"]][fixture] = entry
     counts, reports = {}, {}
+    exclusions_path = ignore_path(prune.REPO) if excluded else None
     for name in assemblies:
         if not pattern and cached_cases.get(name) is not None:
             counts[name] = cached_cases[name]
@@ -3883,7 +3897,7 @@ def estimate_plan_tests(assemblies, catalog, info, present, cached_cases):
             ignored = sum(n for test, n in tests if excluded.match(test))
             if ignored:
                 try:
-                    since = max(os.path.getmtime(path) for path in [".kit-test-ignore", *prune.scripts(info[name]["dir"])])
+                    since = max(os.path.getmtime(path) for path in [exclusions_path, *prune.scripts(info[name]["dir"])])
                 except OSError:
                     continue
                 reports[name] = ignored, max(since, max(entry.get("at", 0) for entry in entries.values()))

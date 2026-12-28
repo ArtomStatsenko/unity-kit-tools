@@ -56,7 +56,7 @@ EXCLUDE TESTS
   ignore [NAME …] [-r WHY]  Add literal names; no names prints the list and comments
   ignore --remove NAME …   Remove exact entries from the ignore file
   ignore NAME … --set-reason WHY  Update reasons for existing entries
-  .kit-test-ignore         Project-root file; literal full names, one per line
+  $GIT_COMMON_DIR/info/kit-test-ignore   Shared by all worktrees of this clone
     Company.Tests.InventoryTests.KnownFailure
     Company.Tests.LegacyTests
   # starts a whole-line comment. Remove an entry to restore the test.
@@ -109,7 +109,7 @@ PROJECT & ENVIRONMENT
   UT_RUN_DIR               Override logs/results directory
   UT_MAX_EDITORS           Override the pool's editor limit (default: 2)
   ! Mirrors are disposable; synchronization deletes stale mirror files.
-  ! Direct kit-unity runs do not read .kit-test-ignore.
+  ! Direct kit-unity runs do not use these exclusions.
 
 EXIT CODES
   0 passed      1 usage / busy / unsafe mirror      2 failures
@@ -272,13 +272,13 @@ TOPICS = {
                      'Cannot combine with --all, --failed, --report, names or namespaces.'),
         'ignore': ('[NAME …] [-r TEXT | --remove | --set-reason TEXT] [--json]',
                    'Add/remove ignore entries, change reasons, or show the file.',
-                   '-r, --reason TEXT  Add new names with one shared comment; duplicates keep old comments.\n--remove           Remove exact file entries, not names matched by broader rules.\n--set-reason TEXT  Change reasons; every named entry must already exist.\nNAME               Literal full test, method, fixture or namespace name.\nExamples: kit-test ignore N.Foo.Bad -r "issue #123"\n          kit-test ignore --remove N.Foo.Bad N.Bar.Bad\n          kit-test ignore N.Foo.Bad --set-reason "new issue"\nNo names: print .kit-test-ignore and comments. Several names share one reason.\nChanging part of a group keeps its other names under the old reason.\nComments directly before names belong to that group; empty groups lose their comments.\nStandalone notes (separated by a blank line) stay. --set-reason never adds missing entries.\nRemoving a method entry does not override a remaining fixture/namespace exclusion.\nRun from the Unity project root. No compiler, test run or run-board change.\nExit 0 shown/updated/already absent; 1 usage, missing reason target or file error.'),
+                   '-r, --reason TEXT  Add new names with one shared comment; duplicates keep old comments.\n--remove           Remove exact file entries, not names matched by broader rules.\n--set-reason TEXT  Change reasons; every named entry must already exist.\nNAME               Literal full test, method, fixture or namespace name.\nExamples: kit-test ignore N.Foo.Bad -r "issue #123"\n          kit-test ignore --remove N.Foo.Bad N.Bar.Bad\n          kit-test ignore N.Foo.Bad --set-reason "new issue"\nNo names: print .kit-test-ignore and comments. Several names share one reason.\nChanging part of a group keeps its other names under the old reason.\nComments directly before names belong to that group; empty groups lose their comments.\nStandalone notes (separated by a blank line) stay. --set-reason never adds missing entries.\nRemoving a method entry does not override a remaining fixture/namespace exclusion.\nRun from the Unity project root. All worktrees share $GIT_COMMON_DIR/info/kit-test-ignore. Outside Git, use .kit-test-ignore in the project root. No compiler, test run or run-board change.\nExit 0 shown/updated/already absent; 1 usage, missing reason target or file error.'),
         'status': ('[--json]', 'Inspect this checkout\'s current kit-test run.',
                    '--json  Output a snapshot as JSON. Does not start tests. Exit 0 idle; 1 active.'),
         'kill': ('[--json]', 'Stop this checkout\'s current kit-test run.',
                  'Uses the recorded process identity.\nThe stopped run exits 143; this command exits 0 when stopped or already idle.'),
         '--report': ('[NAME …] [--json]', 'Show recorded failures with messages/stacks and compile errors.',
-                     'NAME filters the saved report. --json outputs structured results. No tests run.\nReads previous results without applying a newly edited .kit-test-ignore.'),
+                     'NAME filters the saved report. --json outputs structured results. No tests run.\nReads previous results without applying new exclusions.'),
         '--failed': ('[--net] [--plan]', 'Rerun recorded test/fixture failures in this checkout.',
                      '--net   .NET only, without Unity fallback.\n--plan  Preview routing; run nothing.\nThe project ignore list applies. Cannot combine with --unity.\nExit 4 when no recorded tests remain; non-test failures can still fail the run.'),
         '--code-only': ('[options]', 'Alias for kit-test affected --transitive.', 'See kit-test affected --help.'),
@@ -287,7 +287,7 @@ TOPICS = {
                    'The estimate includes cached cases and omits ignored tests. JSON reports counts.estimated_tests or null if unknown.\n'
                    'Use kit-test quick --plan for a quick check or kit-test affected --plan for changed asm and direct dependents.\nRequires an existing compiler/template setup. Runs no tests and keeps previous results.\n--details shows assembly names and routes. --json outputs the full plan as JSON.\n--unity does not combine with named selection, --failed or --net.\nOnly asm with excluded tests bypass result caching and routing learning.'),
         '--unity': ('[--all] [--base REF] [--no-cache]', 'Run selected branch/full-scope asm in Unity only.',
-                    'Cannot combine with names, --failed or --net. Cached verdicts can answer a run.\n--no-cache bypasses verdict reuse. .kit-test-ignore still applies.'),
+                    'Cannot combine with names, --failed or --net. Cached verdicts can answer a run.\n--no-cache bypasses verdict reuse. Test exclusions still apply.'),
         '--net': ('[--all | [--assembly ASM] [NAME … | -n NS] | --failed]', 'Run selected asm on .NET only.',
                   '--assembly restricts selection to the named asm and accepts a positional test filter.\n'
                   'No Unity fallback and no result-verdict reuse. The project ignore list applies.\n[UnityTest] cases are listed in the Unity tail.\nAssemblies unavailable to the .NET compiler fail rather than silently passing.'),

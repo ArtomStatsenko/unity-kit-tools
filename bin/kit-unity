@@ -24,7 +24,7 @@ Names and namespaces OR; categories AND with them. Names are regexes, or their
 literal form when needed; comma separates names except inside parameter lists.
 -a can restrict positional names to the selected asm. Integration tests are excluded
 unless -c Integration is explicit. A whole run requires --all.
-Direct kit-unity runs do not read .kit-test-ignore; use kit-test for project-level
+Direct kit-unity runs do not read the ignore list. Use kit-test for
 persistent exclusions (including kit-test --unity --all).
 
 UT_SRC: project checkout (default: current Git root)

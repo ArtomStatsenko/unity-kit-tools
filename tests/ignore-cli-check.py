@@ -209,4 +209,30 @@ with tempfile.TemporaryDirectory() as folder:
     outside.mkdir()
     assert run('N.Other', cwd=outside).returncode == 1
     assert not (outside / '.kit-test-ignore').exists()
+with tempfile.TemporaryDirectory() as folder:
+    main, linked = Path(folder) / 'main', Path(folder) / 'linked'
+    def git(*args, cwd=main):
+        return subprocess.check_output(['git', *args], cwd=cwd, text=True).strip()
+
+    main.mkdir()
+    git('init', '-q', '--template=')
+    (main / 'ProjectSettings').mkdir()
+    (main / 'ProjectSettings/ProjectVersion.txt').write_text('m_EditorVersion: 6000.0.0f1\n')
+    git('add', 'ProjectSettings')
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-qm', 'project', '--no-gpg-sign')
+    git('worktree', 'add', '-q', '--detach', str(linked))
+    shared = main / '.git/info/kit-test-ignore'
+    assert run('--json', cwd=linked).returncode == 0 and not shared.exists()
+    assert run('N.Shared', '-r', 'known issue', cwd=linked).returncode == 0
+    assert shared.read_text() == '# known issue\nN.Shared\n'
+    assert run(cwd=main).stdout == shared.read_text()
+    assert run('N.Shared', '--set-reason', 'new reason', cwd=main).returncode == 0
+    assert run(cwd=linked).stdout == '# new reason\nN.Shared\n'
+    assert graph.read_ignored_names(linked) == ['N.Shared']
+    assert run('--remove', 'N.Shared', cwd=linked).returncode == 0
+    assert graph.read_ignored_names(main) == []
+    for checkout in (main, linked):
+        assert not (checkout / '.kit-test-ignore').exists()
+        assert not git('status', '--porcelain', cwd=checkout)
+
 print('✓ ignore CLI: individual/group reasons, dedup, display, validation, byte preservation, concurrent add/remove/reason updates, atomic-write failures; no editor/run-board changes')
