@@ -223,6 +223,7 @@ TOPICS = {
                     '--base REF  Comparison base (or KIT_BASE).\n'
                     'A failed reference build stops compilation before dependents can use a stale template DLL.\n'
                     'Requires an imported compiler template. Unchanged reference builds are cached.\n'
+                    '--json includes structured diagnostics per assembly and build stage.\n'
                     'Exit 0 compiled or empty scope; 1 missing response file / reference cycle / usage; 2 compile errors.'),
         'normalize-refs': ('string|guid [--base REF] [--apply] [--json]',
                            'Normalize outgoing references in branch-touched asmdefs.',

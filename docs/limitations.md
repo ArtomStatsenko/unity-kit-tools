@@ -79,6 +79,8 @@ Assembly edits are compiled for verification and unverified edits are restored, 
 
 `kit-asm compile` stops before full compilation if it cannot build the required project references. This prevents dependent assemblies from compiling against stale template DLLs. In this case, `compiled` is empty and compiler diagnostics cover only the reference builds attempted.
 
+Structured `compile --json` diagnostics report recognized compiler error lines, not compiler crashes or failures without an `error CS...` line. File and position are null when a recognized line has no location.
+
 `kit-asm normalize-refs string|guid --apply` changes reference representation after validating target identity, without compiling. It only edits outgoing references in branch-touched `.asmdef` files. Package references require the corresponding package cache to be available; ambiguous names/GUIDs or unresolved references fail before writing. Assemblies without a `.meta` GUID cannot be referenced in `guid` form. `.asmref` links and DLL references are not converted.
 
 ## Resource limits and stopping

@@ -4,6 +4,7 @@ import contextlib
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 import tempfile
 from types import SimpleNamespace
@@ -35,7 +36,7 @@ def install(root, graph):
                 stream.write(f"namespace {name.replace('.', '_')} {{ public class Type {{ }} }}\n")
         ours[name] = folder
         deps[name] = set(references)
-    asm.REPO, asm.TMP = root, os.path.join(root, "tmp")
+    asm.REPO, asm.TMP = root.replace("\\", "/"), os.path.join(root, "tmp")
     os.makedirs(asm.TMP, exist_ok=True)
     asm.OURS.clear()
     asm.OURS.update(ours)
@@ -75,8 +76,49 @@ def invoke(*argv):
     return code, output.getvalue(), dict(asm.JSON_RESULT)
 
 
+def invoke_json():
+    asm.JSON_RESULT.clear()
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+        code = asm.cli(["compile", "--json"])
+    return code, json.loads(output.getvalue())
+
+
 CHAIN = {"Top": (["Mid"], True), "Mid": (["Base"], True), "Base": ([], True)}
 BROKEN = "Base.cs(3,5): error CS1002: ; expected"
+
+
+with tempfile.TemporaryDirectory() as root:
+    install(root, {"A": ([], True), "B": ([], True)})
+    targets(["A", "B"])
+    located = f"{root}\\shared file.cs(3,5,3,7): error CS1002: ; expected"
+    unlocated = "error CS0006: Metadata file missing"
+    command_line = "CSC : error CS2001: Source file missing"
+    warning = "A.cs(1,2): warning CS1030: #warning: 'error CS0006: example'"
+    for failing_reference in (True, False):
+        asm.FRESH.clear()
+        calls = []
+        asm.compile_run = compiler(
+            lambda name, refonly: (False, located + "\n" + unlocated + "\n" + command_line + "\n" + warning)
+            if refonly == failing_reference else (True, ""), calls)
+        code, payload = invoke_json()
+        stage = "reference" if failing_reference else "compile"
+        expected = [entry for name in ("A", "B") for entry in (
+            {"assembly": name, "stage": stage, "code": "CS1002", "file": "shared file.cs", "line": 3,
+             "column": 5, "end_line": 3, "end_column": 7, "message": "; expected"},
+            {"assembly": name, "stage": stage, "code": "CS0006", "file": None, "line": None,
+             "column": None, "message": "Metadata file missing"},
+            {"assembly": name, "stage": stage, "code": "CS2001", "file": None, "line": None,
+             "column": None, "message": "Source file missing"})]
+        check(f"{stage} failure exit", code, 2)
+        check(f"{stage} legacy errors deduplicated", payload["errors"], [located, command_line, warning])
+        check(f"{stage} diagnostics retain assembly", payload.get("diagnostics"), expected)
+        check(f"{stage} failed assemblies", payload["failed"], ["A", "B"])
+    asm.FRESH.clear()
+    asm.compile_run = compiler(lambda name, refonly: (True, "" if refonly else warning), [])
+    code, payload = invoke_json()
+    check("successful compile with warning exits 0", code, 0)
+    check("warning text is not a diagnostic", payload.get("diagnostics"), [])
 
 
 def chain_outcome(name, refonly):
@@ -159,6 +201,7 @@ with tempfile.TemporaryDirectory() as root:
     check("strict success status is passed", payload["status"], "passed")
     check("strict success compiles every affected assembly", payload["compiled"], ["Mid", "Top"])
     check("strict success reports no failure", payload["failed"], [])
+    check("strict success reports no diagnostics", payload.get("diagnostics"), [])
     check("strict success reports no cycle", "cycle" in payload, False)
     check("strict success says nothing about a stale DLL", "template DLL" in text, False)
 
@@ -172,6 +215,7 @@ with tempfile.TemporaryDirectory() as root:
     check("empty scope exits 0", code, 0)
     check("empty scope status is empty", payload["status"], "empty")
     check("empty scope compiles nothing", calls, [])
+    check("empty scope reports no diagnostics", payload.get("diagnostics"), [])
 
 with tempfile.TemporaryDirectory() as root:
     install(root, {"A": ([], True)})
