@@ -359,16 +359,23 @@ def located_errors(outputs):
 def compiler_diagnostics(name, stage_name, stdout):
     found = []
     for text in stdout.splitlines():
-        match = re.match(r"^\s*(?:(?P<file>.+)\((?P<line>\d+),(?P<column>\d+)(?:,(?P<end_line>\d+),(?P<end_column>\d+))?\):\s*|(?i:CSC)\s*:\s*)?error (?P<code>CS\d+):\s*(?P<message>.*)$", text)
+        header = r"(?P<severity>error|warning) (?P<code>CS\d+):\s*(?P<message>.*)$"
+        match = re.match(r"^\s*(?:(?i:CSC)\s*:\s*)?" + header, text)
+        location = None
         if not match:
+            location = re.match(
+                r"^\s*(?P<file>.+?)\((?P<line>\d+),(?P<column>\d+)"
+                r"(?:,(?P<end_line>\d+),(?P<end_column>\d+))?\):\s*" + header, text)
+            match = location
+        if not match or match.group("severity") != "error":
             continue
-        file = match.group("file")
+        file = location.group("file") if location else None
         item = {"assembly": name, "stage": stage_name, "code": match.group("code"),
                 "file": file.replace("\\", "/").removeprefix(REPO + "/") if file else None,
-                "line": int(match.group("line")) if file else None,
-                "column": int(match.group("column")) if file else None, "message": match.group("message")}
-        if match.group("end_line"):
-            item.update(end_line=int(match.group("end_line")), end_column=int(match.group("end_column")))
+                "line": int(location.group("line")) if location else None,
+                "column": int(location.group("column")) if location else None, "message": match.group("message")}
+        if location and location.group("end_line"):
+            item.update(end_line=int(location.group("end_line")), end_column=int(location.group("end_column")))
         found.append(item)
     return found
 

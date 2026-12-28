@@ -92,14 +92,15 @@ with tempfile.TemporaryDirectory() as root:
     install(root, {"A": ([], True), "B": ([], True)})
     targets(["A", "B"])
     located = f"{root}\\shared file.cs(3,5,3,7): error CS1002: ; expected"
-    unlocated = "error CS0006: Metadata file missing"
-    command_line = "CSC : error CS2001: Source file missing"
-    warning = "A.cs(1,2): warning CS1030: #warning: 'error CS0006: example'"
+    unlocated = "error CS0006: Metadata file missing 'B.cs(3,4): error CS1002: example'"
+    command_line = "CSC : error CS2001: Source file missing 'B.cs(3,4): error CS1002: example'"
+    warning = "A.cs(1,2): warning CS1030: #warning: 'B.cs(3,4): error CS1002: example'"
+    outer_error = "A.cs(1,2): error CS1234: 'B.cs(3,4): error CS1002: example'"
     for failing_reference in (True, False):
         asm.FRESH.clear()
         calls = []
         asm.compile_run = compiler(
-            lambda name, refonly: (False, located + "\n" + unlocated + "\n" + command_line + "\n" + warning)
+            lambda name, refonly: (False, located + "\n" + unlocated + "\n" + command_line + "\n" + warning + "\n" + outer_error)
             if refonly == failing_reference else (True, ""), calls)
         code, payload = invoke_json()
         stage = "reference" if failing_reference else "compile"
@@ -107,11 +108,13 @@ with tempfile.TemporaryDirectory() as root:
             {"assembly": name, "stage": stage, "code": "CS1002", "file": "shared file.cs", "line": 3,
              "column": 5, "end_line": 3, "end_column": 7, "message": "; expected"},
             {"assembly": name, "stage": stage, "code": "CS0006", "file": None, "line": None,
-             "column": None, "message": "Metadata file missing"},
+             "column": None, "message": "Metadata file missing 'B.cs(3,4): error CS1002: example'"},
             {"assembly": name, "stage": stage, "code": "CS2001", "file": None, "line": None,
-             "column": None, "message": "Source file missing"})]
+             "column": None, "message": "Source file missing 'B.cs(3,4): error CS1002: example'"},
+            {"assembly": name, "stage": stage, "code": "CS1234", "file": "A.cs", "line": 1,
+             "column": 2, "message": "'B.cs(3,4): error CS1002: example'"})]
         check(f"{stage} failure exit", code, 2)
-        check(f"{stage} legacy errors deduplicated", payload["errors"], [located, command_line, warning])
+        check(f"{stage} legacy errors deduplicated", payload["errors"], [located, unlocated, command_line, warning, outer_error])
         check(f"{stage} diagnostics retain assembly", payload.get("diagnostics"), expected)
         check(f"{stage} failed assemblies", payload["failed"], ["A", "B"])
     asm.FRESH.clear()
