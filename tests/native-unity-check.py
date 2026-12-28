@@ -297,8 +297,10 @@ sys.exit(int(os.environ.get('FAKE_EXIT', '0')))
 
     (source / 'Assets/Build').mkdir()
     (source / 'Assets/Build/Nested.cs').write_text('class Nested {}')
-    (source / 'Build').mkdir()
-    (source / 'Build/Output').touch()
+    outputs = ('build', 'BuILDS')
+    for name in outputs:
+        (source / name).mkdir()
+        (source / name / 'Output').touch()
     shared = root / 'shared package'
     shared.mkdir()
     manifest = source / 'Packages/manifest.json'
@@ -306,7 +308,11 @@ sys.exit(int(os.environ.get('FAKE_EXIT', '0')))
     deps = {'external': 'file:../../shared package', 'embedded': 'file:local'}
     manifest.write_text(json.dumps({'dependencies': deps}))
     ut.sync_mirror(source, mirror)
-    check((mirror / 'Assets/Build/Nested.cs').is_file() and not (mirror / 'Build/Output').exists(), 'only root Build is private')
+    check((mirror / 'Assets/Build/Nested.cs').is_file(), 'nested Build is project content')
+    for name in outputs:
+        check(not (mirror / name).exists(), f'root {name} is private')
+        (mirror / name).mkdir()
+        (mirror / name / 'Local').touch()
     mirrored = json.loads((mirror / 'Packages/manifest.json').read_text())['dependencies']
     check(Path(mirrored['external'][5:]).resolve() == shared.resolve() and mirrored['embedded'] == deps['embedded'], 'mirror package paths')
     check(json.loads(manifest.read_text())['dependencies'] == deps and ut.sync_mirror(source, mirror) == 0, 'stable mirror manifest')
@@ -494,16 +500,20 @@ sys.exit(int(os.environ.get('FAKE_EXIT', '0')))
         check((outside / 'keep').read_text() == 'external' and not (outside / 'new').exists(), 'destination link does not expose external content')
 
     answer = cli('pool', '2', '--json')
-    check(answer.returncode == 0 and json.loads(answer.stdout)['created'] == [str(Path(str(mirror) + '-2'))] and Path(str(mirror) + '-2').is_dir(), answer.stdout)
-    check(not (Path(str(mirror) + '-2') / 'Logs' / '.run.lock').exists(), 'pool clone contains no live lock')
-    (Path(str(mirror) + '-2') / 'Library' / 'keep').write_text('second')
+    sibling = Path(str(mirror) + '-2')
+    check(answer.returncode == 0 and json.loads(answer.stdout)['created'] == [str(sibling)] and sibling.is_dir(), answer.stdout)
+    for name in outputs:
+        check((mirror / name / 'Local').is_file(), f'sync preserves mirror-local {name}')
+        check(not (sibling / name).exists(), f'pool skips root {name}')
+    check((sibling / 'Assets/Build/Nested.cs').is_file(), 'pool copies nested Build')
+    check(not (sibling / 'Logs' / '.run.lock').exists(), 'pool clone contains no live lock')
+    (sibling / 'Library' / 'keep').write_text('second')
     check((mirror / 'Library' / 'keep').read_text() == 'cache', 'mirror files can change independently')
     answer = cli('pool', '2', '--json')
     pool_result = json.loads(answer.stdout)
     check(answer.returncode == 0 and pool_result['requested_size'] == 2 and pool_result['size'] == 2 and pool_result['created'] == [] and str(Path(str(mirror) + '-2')) in pool_result['existing'], 'JSON pool uses existing mirrors')
     cap = mirror / ut.platform.POOL_MAX_EDITORS
     check(not cap.exists() and pool_result['configured_max_editors'] is None, 'legacy pools keep their default')
-    sibling = Path(str(mirror) + '-2')
     (sibling / ut.platform.POOL_MEMBER).unlink()  # migrate an existing pool created without member markers
     for bad in (('pool', '2', '--max-editors', '0'), ('pool', '2', '--max-editors=3'), ('--all', '--max-editors=1')):
         answer = cli(*bad, '--json')

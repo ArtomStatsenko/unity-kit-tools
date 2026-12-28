@@ -156,6 +156,8 @@ For `status`, 1 means a run is active and 0 means no active run.
 
 Runs Unity itself in a disposable project mirror. The working editor can remain open on the source project.
 
+Mirror sync and pool creation skip `build` and `builds` at the project root, regardless of case. Sync leaves existing outputs in each mirror untouched. Nested directories such as `Assets/Build` are copied normally.
+
 ```text
 kit-unity EditMode --all
 kit-unity PlayMode ExampleTests

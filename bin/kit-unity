@@ -438,12 +438,16 @@ def date_sources(src):
     return dated
 
 
-PROTECTED = {'Library', 'Temp', 'Logs', 'obj', 'Build', 'Builds', 'UserSettings'}
+PROTECTED = {'Library', 'Temp', 'Logs', 'obj', 'UserSettings'}
+
+
+def is_build_output(name):
+    return name.lower() in ('build', 'builds')
 
 
 def excluded(relative):
     parts = relative.parts
-    return (parts[0] in PROTECTED or '.git' in parts or '.worktrees' in parts
+    return (parts[0] in PROTECTED or is_build_output(parts[0]) or '.git' in parts or '.worktrees' in parts
             or ('.claude', 'worktrees') in zip(parts, parts[1:]) or relative.suffix in ('.csproj', '.sln'))
 
 
@@ -1194,6 +1198,14 @@ class Run:
             if not self.take(self.primary / 'Logs' / '.run.lock'): die('the mirror is busy — make the pool when it is idle')
         configured = self.options.max_editors or platform.configured_max_editors(self.primary)
         effective = platform.max_editors(self.primary, configured)
+        ignore_runtime = shutil.ignore_patterns('Logs', 'UnityLockfile')
+
+        def ignore(directory, names):
+            skipped = ignore_runtime(directory, names)
+            if Path(directory) == self.primary:
+                skipped.update(name for name in names if is_build_output(name))
+            return skipped
+
         def copy_file(source, destination):
             if clone_file(source, destination):
                 return destination
@@ -1209,8 +1221,7 @@ class Run:
                 continue
             temporary = Path(str(self.primary) + '.cloning-' + self.token)
             try:
-                shutil.copytree(self.primary, temporary, symlinks=True, copy_function=copy_file,
-                                ignore=shutil.ignore_patterns('Logs', 'UnityLockfile'))
+                shutil.copytree(self.primary, temporary, symlinks=True, copy_function=copy_file, ignore=ignore)
                 write(temporary / 'Logs' / '.kit-unity-mirror', 'kit-unity disposable mirror')
                 for name in ('last-src', 'last-tree'):
                     if (self.primary / 'Logs' / name).exists(): shutil.copyfile(self.primary / 'Logs' / name, temporary / 'Logs' / name)
