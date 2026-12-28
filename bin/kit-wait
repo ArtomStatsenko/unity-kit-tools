@@ -22,6 +22,13 @@ import kit_help
 from kit_progress import LiveProgress, phase_line, result_lines, total_line, supports_live_output
 
 
+TUNDRA_VERDICT = re.compile(
+    r'(?:\*\*\* )?Tundra build (success|failed)'
+    r'(?: \(\d+(?:\.\d+)? seconds(?: - \d+:\d{2}:\d{2})?\))?'
+    r'(?:, \d+ items updated(?:, \d+ (?:items )?evaluated)?|\. \d+ items\.?)?'
+)
+
+
 class CompileLog:
     def __init__(self, offset, identity, marked, tail=b''):
         self.offset, self.identity, self.marked = offset, identity, marked
@@ -35,9 +42,10 @@ class CompileLog:
             if self.done:
                 self.last = '\n'.join(self.block)
             self.block, self.done, self.started = [], False, True
-        if 'Tundra build failed' in line or ('error CS' in line and re.search(r'error CS\d+: ', line)):
+        verdict = TUNDRA_VERDICT.fullmatch(line.strip())
+        if (verdict and verdict.group(1) == 'failed') or ('error CS' in line and re.search(r'error CS\d+: ', line)):
             self.block.append(line.rstrip('\r\n'))
-        if ('Tundra build success' in line or 'Tundra build failed' in line) and (self.started or not self.marked):
+        if verdict and (self.started or not self.marked):
             self.done = True
             self.block.append('done')
 
@@ -194,16 +202,18 @@ def main(argv=None):
             last_phase, next_progress = phase, elapsed + 60
         time.sleep(min(0.2, args.timeout - elapsed))
     errors = sorted(set(re.findall(r'(?:\S.*?\(\d+,\d+\): )?error CS\d+: .*', block)))
+    failed = any((match := TUNDRA_VERDICT.fullmatch(line.strip())) and match.group(1) == 'failed'
+                 for line in block.splitlines())
     elapsed = round(time.monotonic() - started)
     if args.json:
-        outcome = 'compile_errors' if errors else 'build_failed' if 'Tundra build failed' in block else 'success'
+        outcome = 'compile_errors' if errors else 'build_failed' if failed else 'success'
         print(json.dumps({'schema_version': 1, 'tool': 'kit-wait', 'action': 'wait', 'exit_code': int(outcome != 'success'), 'outcome': outcome, 'path': str(log), 'elapsed_seconds': elapsed, 'error_count': len(errors), 'errors': [error[:1000] for error in errors[:20]]}, ensure_ascii=True))
         return 1 if outcome != 'success' else 0
     if errors:
         for error in errors[:20] if args.details else ():
             print('  ' + error)
         verdict = f'✗ {len(errors)} error CS'
-    elif 'Tundra build failed' in block:
+    elif failed:
         if args.details:
             print(f'  {log}')
         verdict = '✗ the build failed with no error CS line'

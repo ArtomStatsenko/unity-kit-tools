@@ -176,6 +176,7 @@ EXIT CODES
 WORKFLOW
   kit-wait mark            Save Editor.log offset before editing
   kit-wait                 Wait from the saved mark, or from the current log end
+  Only a Tundra verdict line signals completion. Quoted or embedded mentions are ignored.
 
 OPTIONS
   --details                Show compiler errors and the failed build log path

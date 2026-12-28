@@ -26,6 +26,14 @@ cases=[
     ('newer success',START+'error CS1061: no\n'+BAD+START+OK,0,'✓ compiled clean'),
     ('not our compile',OK,5,'✗ no compile started'),
     ('additional run',START+'Tundra requires additional run\n'+START+OK,0,'✓ compiled clean'),
+    ('quoted success',START+'message: "Tundra build success"\n',5,'✗ a compile started'),
+    ('quoted failure',START+'message: "Tundra build failed"\n',5,'✗ a compile started'),
+    ('quoted failure then success',START+'message: "Tundra build failed"\n'+OK,0,'✓ compiled clean'),
+    ('bare failure',START+'Tundra build failed',1,'✗ the build failed'),
+    ('elapsed suffix',START+'*** Tundra build success (23.19 seconds - 0:00:23), 100 items updated, 200 evaluated\n',0,'✓ compiled clean'),
+    ('item summary',START+'*** Tundra build success. 100 items\n',0,'✓ compiled clean'),
+    ('punctuated item summary',START+'*** Tundra build success. 100 items.\n',0,'✓ compiled clean'),
+    ('whitespace failure',START+'  *** Tundra build failed (9.64 seconds), 327 items updated \t\n',1,'✗ the build failed'),
 ]
 with tempfile.TemporaryDirectory() as tmp:
     def check(case):
@@ -35,7 +43,15 @@ with tempfile.TemporaryDirectory() as tmp:
         assert result.returncode==code and result.stdout.splitlines()[-2].startswith(prefix) and result.stdout.splitlines()[-1].startswith("Total · "),(name,result.stdout,result.stderr)
     with ThreadPoolExecutor() as pool:
         list(pool.map(check,cases))
-    for name, text, code, outcome in [('ok', START+OK, 0, 'success'), ('bad', START+'error CS1000: failed\n'+BAD, 1, 'compile_errors'), ('failed', START+BAD, 1, 'build_failed'), ('idle', '', 5, 'timeout')]:
+    for name, text, code, outcome in [
+        ('ok', START+OK, 0, 'success'),
+        ('bad', START+'error CS1000: failed\n'+BAD, 1, 'compile_errors'),
+        ('failed', START+BAD, 1, 'build_failed'),
+        ('idle', '', 5, 'timeout'),
+        ('prefix', START+'*** Tundra build success was expected\n', 5, 'timeout'),
+        ('quoted-failure-success', START+'"Tundra build failed"\n'+OK, 0, 'success'),
+        ('whitespace-failure', START+'  Tundra build failed \t\n', 1, 'build_failed'),
+    ]:
         path = Path(tmp)/('json-'+name); path.write_text(text, encoding='utf-8')
         result = subprocess.run([sys.executable,str(TOOL),'--json','--from','0','--timeout','0'], env=dict(os.environ,UT_EDITOR_LOG=str(path)), capture_output=True,text=True)
         data = json.loads(result.stdout)
