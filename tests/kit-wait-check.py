@@ -29,7 +29,6 @@ cases=[
     ('quoted success',START+'message: "Tundra build success"\n',5,'✗ a compile started'),
     ('quoted failure',START+'message: "Tundra build failed"\n',5,'✗ a compile started'),
     ('quoted failure then success',START+'message: "Tundra build failed"\n'+OK,0,'✓ compiled clean'),
-    ('bare failure',START+'Tundra build failed',1,'✗ the build failed'),
     ('elapsed suffix',START+'*** Tundra build success (23.19 seconds - 0:00:23), 100 items updated, 200 evaluated\n',0,'✓ compiled clean'),
     ('item summary',START+'*** Tundra build success. 100 items\n',0,'✓ compiled clean'),
     ('punctuated item summary',START+'*** Tundra build success. 100 items.\n',0,'✓ compiled clean'),
@@ -164,6 +163,29 @@ with tempfile.TemporaryDirectory() as tmp:
                 code = module.main(['--from', '0', '--timeout', '0'])
             assert sleep.call_count == 1
             assert code == expected and output.getvalue().splitlines()[-2].startswith(verdict) and output.getvalue().splitlines()[-1].startswith("Total · "), (mutation, label, code, output.getvalue())
+
+    for bare in ('success', 'failed'):
+        for completion in (False, True):
+            log.write_text(START + 'Tundra build ' + bare, encoding='utf-8')
+            def settle_append(seconds):
+                assert seconds == 0.2
+                assert sleep.call_count <= 3
+                with log.open('a', encoding='utf-8') as stream:
+                    if sleep.call_count == 1:
+                        stream.write(' was expected\n')
+                    elif sleep.call_count == 2 and completion:
+                        stream.write(OK)
+            output = io.StringIO()
+            with patch.dict(os.environ, UT_EDITOR_LOG=str(log)), patch.object(module.time, 'sleep', side_effect=settle_append) as sleep, patch.object(module.time, 'monotonic', return_value=0), contextlib.redirect_stdout(output):
+                code = module.main(['--from', '0', '--timeout', '1' if completion else '0'])
+            assert code == (0 if completion else 5), (bare, completion, code, output.getvalue())
+            assert ('✓ compiled clean' if completion else '✗ a compile started but did not finish') in output.getvalue()
+            assert sleep.call_count == (3 if completion else 1)
+
+    for bare, expected in (('success', 0), ('failed', 1)):
+        log.write_text(START + 'Tundra build ' + bare, encoding='utf-8')
+        with patch.dict(os.environ, UT_EDITOR_LOG=str(log)), patch.object(module.time, 'sleep'), contextlib.redirect_stdout(io.StringIO()):
+            assert module.main(['--from', '0', '--timeout', '0']) == expected
 
     log.write_text('', encoding='utf-8')
     clock = iter([0, 0, 1, 60, 61, 121, 122])

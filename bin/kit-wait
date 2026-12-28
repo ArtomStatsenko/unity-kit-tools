@@ -36,6 +36,7 @@ class CompileLog:
         self.started = self.done = self.saw_start = False
         self.block, self.last = [], ''
         self.verdict = ''
+        self.reset = False
 
     def line(self, line):
         if 'bee_backend' in line and re.search(r'Starting: .*bee_backend', line):
@@ -50,9 +51,11 @@ class CompileLog:
             self.block.append('done')
 
     def poll(self, log):
+        self.reset = False
         try:
             stream = log.open('rb')
         except FileNotFoundError:  # between removal and creation during rotation
+            self.reset = True
             return ''
         with stream:
             info = os.fstat(stream.fileno())
@@ -63,11 +66,13 @@ class CompileLog:
                 return self.verdict
             if identity != self.identity or info.st_size < previous_end:
                 self.__init__(0, identity, self.marked)
+                self.reset = True
             elif self.tail:
                 # copytruncate can refill this inode past the old offset between polls.
                 stream.seek(self.size - len(self.tail))
                 if stream.read(len(self.tail)) != self.tail:
                     self.__init__(0, identity, self.marked)
+                    self.reset = True
             stream.seek(self.offset)
             partial = None
             for raw in stream:
@@ -179,8 +184,10 @@ def main(argv=None):
                 live.write("")
                 live.flush()
             time.sleep(0.2)  # output can land just after the Tundra verdict
-            block = reader.poll(log) or block
-            break
+            settled = reader.poll(log)
+            if settled or reader.reset:
+                block = settled or block
+                break
         elapsed = time.monotonic() - started
         if elapsed >= args.timeout:
             if live:
