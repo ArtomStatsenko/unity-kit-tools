@@ -47,6 +47,19 @@ git config core.hooksPath githooks
 
 Git uses its own hook launcher; this does not add a Bash dependency to the installed runtime commands.
 
+## Compare kit-csproj with Unity
+
+Run this optional regression check from the tools repository with a trusted checkout, its licensed Unity editor, the Rider integration package and permission to create directory symlinks.
+
+```text
+python scripts/compare-unity-projects.py /path/to/checkout
+python scripts/compare-unity-projects.py /path/to/checkout --baseline /path/to/reviewed.json
+```
+
+The script leases a disposable mirror through `kit-unity` (set `UT_MIRROR` to pin one) and runs Rider's `SyncSolution` in batch mode. It checks solution entries and configuration mappings, then recreates each local assembly project in a temporary directory using the others as templates. It repeats the comparison with leftover package projects present. XML formatting, item order and equivalent DLL paths are normalized.
+
+The first run fails on any difference. Review the local JSON report and save a copy outside version control if you accept specific refusals or missing `None` files. The second command allows only those entries. Changes to sources, dependencies, compiler settings, solution entries or results between passes always fail. Keep project names, paths, logs and reports private.
+
 ## Validation evidence
 
 Describe what actually ran:

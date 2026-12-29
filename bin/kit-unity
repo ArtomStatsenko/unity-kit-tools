@@ -1342,8 +1342,17 @@ class Run:
         print(rows[1])
         return code
 
-    def execute(self, argv):
-        options = self.options
+    def start_editor(self, editor, args, env):
+        self.child = subprocess.Popen(platform.command(editor, *args), cwd=self.mirror, env=env,
+                                      stdout=sys.stderr if self.options.json else None)
+        self.child_identity = child_identity = identity(self.child.pid)
+        write(self.lock / 'unity', self.child.pid)
+        watchdog_args = [str(os.getpid()), str(identity(os.getpid())), str(self.child.pid), str(child_identity), str(self.lock), str(self.source_lock), self.token]
+        self.watchdog = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '--_watchdog', *watchdog_args],
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                         start_new_session=os.name != 'nt', **({'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}))
+
+    def project_editor(self):
         version_file = self.src / 'ProjectSettings' / 'ProjectVersion.txt'
         if not version_file.is_file(): die(f'not a Unity project: {self.src} — cd into one, or set UT_SRC')
         validate_mirror(self.src, self.primary)
@@ -1351,8 +1360,13 @@ class Run:
         if not version: die('ProjectVersion.txt does not name an editor version')
         editor = platform.editor_path(version.group(1), os.environ.get('UT_UNITY'))
         if not Path(editor).is_file(): die(f"can't find the editor: {editor}")
-        self.board(dict(pid=os.getpid(), started=self.started, args=' '.join(argv), phase='queued'), new=True)
         write(self.primary / 'Logs' / '.kit-unity-mirror', 'kit-unity disposable mirror')
+        return editor
+
+    def execute(self, argv):
+        options = self.options
+        editor = self.project_editor()
+        self.board(dict(pid=os.getpid(), started=self.started, args=' '.join(argv), phase='queued'), new=True)
         self.acquire_source()
         atomic_text(self.run_dir / 'last-failed', self.scope.platform + '\n!retry-unavailable\n')
         with contextlib.suppress(FileNotFoundError): (self.run_dir / 'last-summary').unlink()
@@ -1406,14 +1420,7 @@ class Run:
                    KIT_UNITY_CLR_FIXTURE=options.fixture if framework and not (os.environ.get('GT_TEST_FILTER')
                                                                              or os.environ.get('GT_TEST_EXCLUDE')) else '',
                    KIT_UNITY_COMPLETED_CASES=os.environ.get("GT_SELECTION_NET_CASES", "") if discovery else "")
-        self.child = subprocess.Popen(platform.command(editor, *args), cwd=self.mirror, env=env,
-                                      stdout=sys.stderr if options.json else None)
-        self.child_identity = child_identity = identity(self.child.pid)
-        write(self.lock / 'unity', self.child.pid)
-        watchdog_args = [str(os.getpid()), str(identity(os.getpid())), str(self.child.pid), str(child_identity), str(self.lock), str(self.source_lock), self.token]
-        self.watchdog = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '--_watchdog', *watchdog_args],
-                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                         start_new_session=os.name != 'nt', **({'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}))
+        self.start_editor(editor, args, env)
         duration_path = self.primary / 'Logs' / 'durations'
         expected = next((line.split()[1] for line in read(duration_path).splitlines() if line.split()[:1] == [self.scope.key()]), '')
         if expected: write(self.lock / 'expect', expected)

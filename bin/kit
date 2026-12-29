@@ -13,7 +13,7 @@ from kit_progress import styled, supports_live_output
 PROJECT_ACTIONS = (
     ("Tests", "Run tests, preview plans, and inspect results", "Tests"),
     ("Assemblies", "Check, compile, and inspect assemblies", "Assemblies"),
-    ("Sync C# projects", "Update .csproj sources and project references", ("kit-csproj",)),
+    ("Sync C# projects", "Create and sync .csproj files and update .sln", ("kit-csproj",)),
 )
 
 TEST_ACTIONS = (

@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """Sync Unity project sources and local assembly references without launching Unity.
 
-  kit-csproj                  every csproj in the repo root
-  kit-csproj NAME ...         only these asm (exact names or unique dotted suffixes)
+  kit-csproj                  all local assemblies
+  kit-csproj NAME ...         selected asm and missing dependencies
   kit-csproj --dry-run [--json] [NAME ...]  report changes without writing
 
 A .cs belongs to the nearest .asmdef above it (Assets/ and Packages/, tracked or new, Unity's
 hidden `~` and `.` folders skipped). Adds the missing files, drops the deleted and moved ones.
-External references, new projects and the .sln still need Unity.
+Creates missing projects from an existing Unity project and registers them in the root .sln.
 """
 import codecs
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import uuid
+import xml.etree.ElementTree as ET
+from pathlib import Path
 from xml.sax.saxutils import escape, unescape
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -22,6 +26,7 @@ import kit_help
 from kit_progress import phase_line
 import kit_platform as platform
 
+TEST_RUNNERS = {"UnityEngine.TestRunner", "UnityEditor.TestRunner"}
 COMPILE = re.compile(r'^[ \t]*<Compile Include="([^"]+)" />\r?\n', re.M)
 REFERENCE = re.compile(
     r'^[ \t]*<ProjectReference Include="([^"]+)\.csproj"[ \t]*'
@@ -30,6 +35,10 @@ REFERENCE = re.compile(
 
 def die(message):
     sys.exit("✗ " + message)
+
+
+def valid_name(name):
+    return isinstance(name, str) and bool(name.strip()) and not re.search(r'[<>:"/\\|?*\x00-\x1f]', name)
 
 
 def project_inputs(root):
@@ -47,7 +56,7 @@ def project_inputs(root):
                 path = os.path.join(directory, name)
                 if name.endswith((".cs", ".asmdef", ".asmref")) and os.path.isfile(path):
                     paths.append(os.path.relpath(path, root).replace(os.sep, "/"))
-    names, guids, assemblies = {}, {}, {}
+    names, guids, definitions = {}, {}, {}
     owners = {}
     for path in paths:
         if path.endswith((".asmdef", ".asmref")):
@@ -59,14 +68,14 @@ def project_inputs(root):
             with open(os.path.join(root, path), encoding="utf-8-sig") as file:
                 definition = json.load(file)
                 name = definition["name"]
-            if not isinstance(name, str) or not name or any(part in name for part in ("/", "\\", "\0")):
+            if not valid_name(name):
                 die(f"invalid asm name in {path}")
-            if name in assemblies:
+            if name in definitions:
                 die(f"duplicate asm name: {name}")
             refs = definition.get("references", [])
             if not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs):
                 die(f"invalid references in {path}")
-            assemblies[name] = refs
+            definitions[name] = (path, definition)
             names[os.path.dirname(path)] = name
             meta = os.path.join(root, path + ".meta")
             if os.path.isfile(meta):
@@ -82,8 +91,8 @@ def project_inputs(root):
                 reference = json.load(file)["reference"]
             name = guids.get(reference[5:]) if reference.startswith("GUID:") else reference
             # An unresolved .asmref owns its subtree; do not assign its scripts to an outer assembly.
-            names[os.path.dirname(path)] = name if name in assemblies else None
-    owned = {name: set() for name in assemblies}
+            names[os.path.dirname(path)] = name if name in definitions else None
+    owned = {name: set() for name in definitions}
     for path in paths:
         if not path.endswith(".cs"):
             continue
@@ -92,31 +101,237 @@ def project_inputs(root):
             folder = os.path.dirname(folder)
         if folder in names and names[folder] is not None:  # shortcut: files outside any asmdef (Assembly-CSharp) are left alone
             owned[names[folder]].add(path)
+    # Resolve package GUIDs before deciding whether an Editor assembly names either runner.
+    packages = package_names(root, {ref for _, d in definitions.values() for ref in d.get("references", [])
+                                    if ref.startswith("GUID:") and ref[5:] not in guids})
     references = {}
-    for name, refs in assemblies.items():
-        resolved = {guids.get(ref[5:]) if ref.startswith("GUID:") else ref for ref in refs}
-        references[name] = resolved & assemblies.keys()
-    return owned, references
+    for name, (path, definition) in definitions.items():
+        resolved = {guids.get(ref[5:], packages.get(ref, ref)) if ref.startswith("GUID:") else ref
+                    for ref in definition.get("references", [])}
+        if (definition.get("includePlatforms") == ["Editor"] and name not in TEST_RUNNERS
+                and resolved.isdisjoint(TEST_RUNNERS)):
+            resolved.update(TEST_RUNNERS)
+        references[name] = resolved & definitions.keys()
+        definitions[name] = (path, definition, resolved - references[name])
+    return owned, references, definitions
 
 
-def project_reference(root, name, indent, newline):
+def project_guid(root, name):
     with open(os.path.join(root, name + ".csproj"), encoding="utf-8-sig") as file:
-        guid = re.search(r"<ProjectGuid>([^<]+)</ProjectGuid>", file.read())
+        match = re.search(r"<ProjectGuid>\s*([^<]+?)\s*</ProjectGuid>", file.read())
+    return match and match[1]
+
+
+def unity_guid(root, name):
+    # Rider's SolutionGuidGenerator uses .NET Guid(byte[]) field order.
+    key = (os.path.basename(root) + name + "salt").encode()
+    return "{" + str(uuid.UUID(bytes_le=hashlib.md5(key, usedforsecurity=False).digest())) + "}"
+
+
+def solution_changes(root, names, guids):
+    solutions = list(Path(root).glob("*.sln"))
+    if not solutions:
+        return None, [], {}
+    solution = Path(root) / (os.path.basename(root) + ".sln")
+    if solution not in solutions:
+        if len(solutions) != 1:
+            die("ambiguous root solution: " + ", ".join(sorted(p.name for p in solutions)))
+        solution = solutions[0]
+    target, original, raw = platform.read_for_update(solution)
+    encoding = "utf-8-sig" if raw.startswith(codecs.BOM_UTF8) else "utf-8"
+    text = raw.decode(encoding)
+    newline = "\r\n" if "\r\n" in text else "\n"
+    entries = re.findall(r'^Project\("[^"]+"\)\s*=\s*"[^"]*",\s*"([^"]+)",\s*"({[^"]+})"', text, re.M)
+    paths = {os.path.normpath(path.replace("\\", "/")).casefold(): guid for path, guid in entries}
+    ids = {guid.casefold() for _, guid in entries}
+    added, projects, configs = [], [], []
+    for name in sorted(names):
+        path = name + ".csproj"
+        if path.casefold() in paths:
+            if name in guids:
+                guids[name] = paths[path.casefold()]
+            continue
+        guid = guids.get(name) or project_guid(root, name) or unity_guid(root, name)
+        if not re.fullmatch(r"\{[0-9a-fA-F-]{36}\}", guid) or guid.casefold() in ids:
+            die(f"invalid or duplicate project GUID for {name} in {solution.name}")
+        ids.add(guid.casefold())
+        added.append(name)
+        projects.extend([f'Project("{{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}}") = "{name}", "{path}", "{guid}"',
+                         "EndProject"])
+        configs.append(guid)
+    if not added:
+        return None, [], paths
+    start = re.search(r"^Global[ \t]*\r?$", text, re.M)
+    if not start or not re.search(r"^EndGlobal[ \t]*\r?$", text[start.end():], re.M):
+        die(f"invalid solution structure in {solution.name}")
+    text = text[:start.start()] + newline.join(projects) + newline + text[start.start():]
+    section = re.search(r"(?ms)^[ \t]*GlobalSection\(SolutionConfigurationPlatforms\).*?^[ \t]*EndGlobalSection", text)
+    if section:
+        platforms = [line.split("=", 1)[0].strip() for line in section[0].splitlines()[1:] if "=" in line]
+        lines = [f"\t\t{guid}.{config}.{key} = {config}{newline}" for guid in configs
+                 for config in platforms for key in ("ActiveCfg", "Build.0")]
+        mapping = re.search(r"(?ms)^[ \t]*GlobalSection\(ProjectConfigurationPlatforms\).*?(?=^[ \t]*EndGlobalSection)", text)
+        pos = mapping.end() if mapping else text.rindex("EndGlobal")
+        block = "".join(lines)
+        if not mapping:
+            block = "\tGlobalSection(ProjectConfigurationPlatforms) = postSolution" + newline + block + "\tEndGlobalSection" + newline
+        text = text[:pos] + block + text[pos:]
+    return (target, original, text.encode(encoding)), added, paths
+
+
+def package_names(root, requested):
+    names = {}
+    if any(ref.startswith("GUID:") for ref in requested):
+        for meta in (Path(root) / "Library/PackageCache").rglob("*.asmdef.meta"):
+            match = re.search(r"^guid: (\w+)", meta.read_text(encoding="utf-8-sig"), re.M)
+            if match and "GUID:" + match[1] in requested:
+                definition = json.loads(meta.with_suffix("").read_text(encoding="utf-8-sig"))
+                names["GUID:" + match[1]] = definition["name"]
+    return names
+
+
+def template_settings(root, path, definition):
+    response = (Path(root) / path).with_name("csc.rsp")
+    settings = {key: definition.get(key, False) for key in ("noEngineReferences", "overrideReferences")}
+    for key in ("precompiledReferences", "includePlatforms", "excludePlatforms",
+                "defineConstraints", "optionalUnityReferences", "versionDefines"):
+        values = definition.get(key, [])
+        if not isinstance(values, list):
+            die(f"invalid {key} in {path}")
+        settings[key] = sorted(values, key=lambda value: json.dumps(value, sort_keys=True))
+    settings["csc.rsp"] = response.read_text(encoding="utf-8-sig").strip() if response.is_file() else ""
+    return settings
+
+
+def read_template(root, template):
+    raw = (Path(root) / (template + ".csproj")).read_bytes()
+    try:
+        project = ET.fromstring(raw)
+    except ET.ParseError as error:
+        die(f"invalid template {template}.csproj: {error}")
+    if project.tag.startswith("{"):
+        project.set("xmlns", project.tag[1:].split("}")[0])
+        for element in project.iter():
+            element.tag = element.tag.split("}")[-1]
+    if project.tag != "Project" or project.findtext("PropertyGroup/AssemblyName") != template:
+        die(f"invalid template {template}.csproj: expected matching AssemblyName")
+    if not any(project.findtext("PropertyGroup/" + key) for key in ("TargetFrameworkVersion", "TargetFramework")):
+        die(f"invalid template {template}.csproj: missing target framework")
+    # Script assemblies are rebuilt from the target's references. Unity implicitly adds the UI pair.
+    for group in list(project):
+        if group.tag == "ItemGroup":
+            for item in list(group):
+                if item.tag == "Reference":
+                    assembly = item.get("Include", "").split(",")[0]
+                    hint = item.findtext("HintPath", "").replace("\\", "/")
+                    if "Library/ScriptAssemblies/" in hint and assembly not in ("UnityEditor.UI", "UnityEngine.UI"):
+                        group.remove(item)
+                elif item.tag != "Analyzer":
+                    group.remove(item)
+            if not len(group):
+                project.remove(group)
+        elif group.tag not in ("PropertyGroup", "Import"):
+            project.remove(group)
+    return raw, project
+
+
+def inherited_settings(project):
+    # Ignore only the properties replaced for each new assembly.
+    replaced = {"ProjectGuid", "AssemblyName", "RootNamespace", "AllowUnsafeBlocks", "OutputPath"}
+    return {
+        "compiler settings": [(group.get("Condition"), item.tag, item.get("Condition"), item.text)
+                              for group in project.findall("PropertyGroup") for item in group
+                              if item.tag not in replaced],
+        "references": {(item.get("Include"), item.findtext("HintPath", "").replace("\\", "/"))
+                       for item in project.findall("ItemGroup/Reference")},
+        "analyzers": {item.get("Include") for item in project.findall("ItemGroup/Analyzer")},
+        "imports": (project.get("Sdk"), [item.get("Project") for item in project.findall("Import")]),
+    }
+
+
+def compatible_template(root, name, settings, templates):
+    differences = {n: [k for k in settings if settings[k] != other[k]] for n, other in templates.items()}
+    matches = sorted(n for n, diff in differences.items() if not diff)
+    if not matches:
+        reason = "no local .csproj with an .asmdef"
+        if differences:
+            closest = min(differences, key=lambda n: (len(differences[n]), n))
+            reason = f"{closest} differs in {', '.join(differences[closest])}"
+        die(f"no compatible template for {name}: {reason}. Regenerate project files in Unity")
+    template = matches[0]
+    raw, project = read_template(root, template)
+    expected = inherited_settings(project)
+    for candidate in matches[1:]:
+        actual = inherited_settings(read_template(root, candidate)[1])
+        conflicts = [key for key in expected if actual[key] != expected[key]]
+        if conflicts:
+            die(f"ambiguous templates for {name}: {template} and {candidate} differ in "
+                f"{', '.join(conflicts)}. Regenerate project files in Unity")
+    for item in project.findall("ItemGroup/Reference/HintPath") + project.findall("ItemGroup/Analyzer"):
+        path = item.get("Include") or item.text
+        if not path or not (Path(root) / path.replace("\\", "/")).is_file():
+            die(f"no compatible template for {name}: {template}.csproj needs {path}")
+    return template, raw, project
+
+
+def new_project(root, name, guid, definitions, templates, solution_paths):
+    path, definition, external = definitions[name]
+    settings = template_settings(root, path, definition)
+    template, raw, project = compatible_template(root, name, settings, templates)
+    required = external - {item.get("Include", "").split(",")[0] for item in project.findall("ItemGroup/Reference")}
+    props = project.find("PropertyGroup")
+    for key, value in (("AssemblyName", name), ("ProjectGuid", guid),
+                       ("RootNamespace", definition.get("rootNamespace") or ""),
+                       ("AllowUnsafeBlocks", str(bool(definition.get("allowUnsafeCode"))))):
+        for element in project.findall("PropertyGroup/" + key) or [ET.SubElement(props, key)]:
+            element.text = value
+    for output in project.findall("PropertyGroup/OutputPath"):
+        output.text = re.sub(r"(^|[/\\])" + re.escape(template) + r"(?=[/\\]|$)",
+                             lambda m: m[1] + name, output.text or "")
+    if "Sdk" in project.attrib:
+        ET.SubElement(props, "EnableDefaultCompileItems").text = "false"
+    items = ET.Element("ItemGroup")
+    project.insert(next((i for i, e in enumerate(project) if e.tag in ("ItemGroup", "Import")), len(project)), items)
+    ET.SubElement(items, "None", Include=path)
+    response = Path(path).with_name("csc.rsp")
+    if (Path(root) / response).is_file():
+        ET.SubElement(items, "None", Include=response.as_posix())
+    for ref in sorted(required):
+        if not valid_name(ref):
+            die(f"cannot resolve package reference {ref} for {name}")
+        # Unity can leave obsolete package projects on disk after removing them from the solution.
+        if (ref + ".csproj").casefold() in solution_paths and (Path(root) / (ref + ".csproj")).is_file():
+            ET.SubElement(items, "ProjectReference", Include=ref + ".csproj")
+        else:
+            dll = Path("Library/ScriptAssemblies") / (ref + ".dll")
+            if not (Path(root) / dll).is_file():
+                die(f"missing package assembly {ref} for {name}")
+            ET.SubElement(ET.SubElement(items, "Reference", Include=ref), "HintPath").text = dll.as_posix()
+    ET.indent(project)
+    text = ET.tostring(project, encoding="unicode", xml_declaration=True) + "\n"
+    if b"\r\n" in raw:
+        text = text.replace("\n", "\r\n")
+    return text.encode("utf-8-sig" if raw.startswith(codecs.BOM_UTF8) else "utf-8")
+
+
+def project_reference(root, name, indent, newline, guids):
+    guid = guids.get(name) or project_guid(root, name)
     include = escape(name, {'"': "&quot;"})
     start = f'{indent}<ProjectReference Include="{include}.csproj"'
     if not guid:
         return start + " />" + newline
-    return newline.join([start + ">", f"{indent}  <Project>{guid[1]}</Project>",
+    return newline.join([start + ">", f"{indent}  <Project>{escape(guid)}</Project>",
                          f"{indent}  <Name>{escape(name)}</Name>", f"{indent}</ProjectReference>", ""])
 
 
-def sync(root, name, wanted, references, dry_run):
+def sync(root, name, wanted, references, dry_run, guids, seed=None):
     csproj = os.path.join(root, name + ".csproj")
     result = {"name": name, "added": [], "removed": [], "skipped": None}
-    if not os.path.exists(csproj):
-        result["skipped"] = "no csproj, needs Unity"
-        return result
-    target, original, raw = platform.read_for_update(csproj)
+    if seed is None:
+        target, original, raw = platform.read_for_update(csproj)
+    else:
+        result["created"] = True
+        raw = seed
     encoding = "utf-8-sig" if raw.startswith(codecs.BOM_UTF8) else "utf-8"
     text = raw.decode(encoding)
     path = lambda m: unescape(m.group(1), {"&quot;": '"', "&apos;": "'"}).replace("\\", "/")  # Unity writes A&B.cs as A&amp;B.cs
@@ -129,13 +344,10 @@ def sync(root, name, wanted, references, dry_run):
     add_refs, drop_refs = references[name] - local, local - references[name]
     if add_refs or drop_refs:
         result.update(references_added=sorted(add_refs), references_removed=sorted(drop_refs))
-    missing = sorted(ref for ref in references[name] if not os.path.isfile(os.path.join(root, ref + ".csproj")))
-    if missing:
-        result["skipped"] = "no csproj for " + ", ".join(missing) + ", needs Unity"
+    if seed is None and not (added or removed or add_refs or drop_refs):
         return result
-    if not (added or removed or add_refs or drop_refs):
-        return result
-    first = COMPILE.search(text) or REFERENCE.search(text)
+    first = COMPILE.search(text) or REFERENCE.search(text) or re.search(
+        r'^[ \t]*<None Include="[^"]+\.asmdef" ?/>\r?\n', text, re.M)
     if not first:
         result["skipped"] = "no Compile or ProjectReference item to insert next to"
         return result
@@ -145,15 +357,19 @@ def sync(root, name, wanted, references, dry_run):
     added_lines = "".join(f'{indent}<Compile Include="{attr(p)}" />{newline}' for p in added)
     text = text[: first.start()] + added_lines + text[first.start() :]
     if add_refs or drop_refs:
-        anchor = REFERENCE.search(text) or COMPILE.search(text)
-        lines = "".join(project_reference(root, ref, indent, newline) for ref in sorted(add_refs))
+        anchor = REFERENCE.search(text) or COMPILE.search(text) or first
+        lines = "".join(project_reference(root, ref, indent, newline, guids) for ref in sorted(add_refs))
         text = text[:anchor.start()] + lines + text[anchor.start():]
         text = REFERENCE.sub(lambda m: "" if path(m) in drop_refs else m.group(0), text)
     if removed:
         removed_paths = set(removed)
         text = COMPILE.sub(lambda m: "" if path(m) in removed_paths else m.group(0), text)
     if not dry_run:
-        platform.write_checked(target, original, text.encode(encoding))
+        if seed is None:
+            platform.write_checked(target, original, text.encode(encoding))
+        else:
+            with open(csproj, "xb") as file:
+                file.write(text.encode(encoding))
     return result
 
 
@@ -170,7 +386,7 @@ def main(args):
     root = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
     if not root:
         die("not inside a git repository")
-    owned, references = project_inputs(root)
+    owned, references, definitions = project_inputs(root)
     names = sorted(owned)
     if args:
         names = []
@@ -181,29 +397,49 @@ def main(args):
             if len(matches) > 1:
                 die(f"ambiguous asm {arg}: {', '.join(matches)}; use its full name")
             names.append(matches[0])
-    elif not any(f.endswith(".csproj") for f in os.listdir(root)):
-        die(f"no csproj in {root} (a worktree has none; run in the checkout Unity opened)")
-
+    existing = {p.stem for p in Path(root).glob("*.csproj")}
+    if not existing and not names:
+        die(f"no Unity .csproj template in {root}")
+    selected = set(names)
+    while names:
+        needed = references[names.pop()] - existing - selected
+        names.extend(needed)
+        selected.update(needed)
+    missing = sorted(selected - existing)
+    guids = {name: unity_guid(root, name) for name in missing}
+    solution, registered, solution_paths = solution_changes(root, selected, guids)
+    seeds = {}
+    if missing:
+        templates = {n: template_settings(root, path, definition)
+                     for n, (path, definition, _) in definitions.items() if n in existing}
+        seeds = {n: new_project(root, n, guids[n], definitions, templates, solution_paths) for n in missing}
     changed, skipped, projects = 0, [], []
-    for name in names:
-        project = sync(root, name, owned[name], references, dry_run)
+    for name in missing + sorted(selected & existing):
+        project = sync(root, name, owned[name], references, dry_run, guids, seeds.get(name))
         projects.append(project)
         if project["skipped"]:
             skipped.append(f"  {name}: {project['skipped']}")
-        elif project["added"] or project["removed"] or "references_added" in project:
-            changed += 1
+        elif name in seeds or project["added"] or project["removed"] or "references_added" in project:
+            if name not in seeds:
+                changed += 1
             if not as_json:
                 summary = f"+{len(project['added'])} −{len(project['removed'])}"
                 if "references_added" in project:
                     summary += f" · refs +{len(project['references_added'])} −{len(project['references_removed'])}"
-                print(phase_line(name, summary))
+                print(phase_line(name, ("new · " if name in seeds else "") + summary))
+    if solution:
+        if not dry_run:
+            platform.write_checked(*solution)
+        if not as_json:
+            print(phase_line(solution[0].name, f"+{len(registered)} projects"))
     if as_json:
-        print(json.dumps({"schema_version": 1, "tool": "kit-csproj", "action": "preview", "exit_code": int(bool(skipped)), "projects": projects}, ensure_ascii=True))
+        print(json.dumps({"schema_version": 1, "tool": "kit-csproj", "action": "preview", "exit_code": int(bool(skipped)), "projects": projects, "solution_added": registered}, ensure_ascii=True))
     else:
         for line in skipped:
             print(phase_line("Skip project", line.strip(), "!"))
         print(phase_line("Preview projects" if dry_run else "Sync projects",
-              f"{changed} {'would update' if dry_run else 'updated'} · {len(names) - changed - len(skipped)} up to date"
+              (f"{len(missing)} {'would create' if dry_run else 'created'} · " if missing else "") +
+              f"{changed} {'would update' if dry_run else 'updated'} · {len(selected) - len(missing) - changed - len(skipped)} up to date"
               + (f" · {len(skipped)} skipped" if skipped else ""), "!" if skipped else "✓"))
     return 1 if skipped else 0
 

@@ -152,7 +152,7 @@ BEFORE YOU RUN
 
 EXIT CODES
   0 done    1 findings / skipped edits / usage    2 compile errors''',
-    'kit-csproj': '''kit-csproj — Synchronize Unity .csproj sources and local project references.
+    'kit-csproj': '''kit-csproj — Create and sync Unity .csproj files and update the root .sln.
 
 SELECT Asm
   kit-csproj [--dry-run [--json]] [NAME …]
@@ -162,12 +162,17 @@ WHAT CHANGES
   Adds missing .cs entries; removes deleted or moved entries.
   Ownership follows .asmdef / .asmref in Assets/ and embedded Packages/.
   Adds and removes local ProjectReference entries using .asmdef names or GUIDs.
-  ! This command writes .csproj files. Review the diff.
+  Creates missing projects and dependencies from a local Unity .csproj template.
+  Adds both test runners to new Editor-only projects unless either is declared.
+  Uses package projects listed in the solution and falls back to compiled DLLs.
+  Registers selected projects in the existing root .sln, including build configurations.
+  ! This command writes .csproj and .sln files. Review the preview.
   --dry-run previews changes without writing; --json requires --dry-run.
 
 LIMITATIONS
-  Leaves external references, DLLs and the solution to Unity.
-  Asm without a .csproj are reported; open Unity to generate them.
+  Creation requires matching .asmdef settings and csc.rsp in a local project.
+  Missing or conflicting templates stop the command before any files are written.
+  Package GUIDs need Library/PackageCache. Unity handles renames and removals.
 
 EXIT CODES
   0 synchronized    1 skipped project / usage / missing or ambiguous asm / file error''',

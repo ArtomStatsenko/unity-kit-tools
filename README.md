@@ -33,7 +33,7 @@ Test runs need the Unity Editor version in `ProjectSettings/ProjectVersion.txt` 
 | `kit-unity PlayMode --all` | Run PlayMode tests in a separate project mirror. |
 | `kit-asm check` | Find unused assembly references and `using` directives in branch-affected code. |
 | `kit-wait` | Wait for a compile result from the open Editor. |
-| `kit-csproj` | Sync sources and local assembly references in existing Unity `.csproj` files. |
+| `kit-csproj` | Create and sync Unity `.csproj` files and update the root `.sln` without opening Unity. |
 | `kit-sub` | Replace exact text matches after validating the requested changes. |
 
 Use `-h` for focused help and `--help-all` for the full command reference. Help runs without a Unity project. Set `NO_COLOR=1` for plain terminal output.

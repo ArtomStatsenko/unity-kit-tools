@@ -271,7 +271,7 @@ Default editor logs:
 
 ## `kit-csproj`
 
-Updates `<Compile>` and `<ProjectReference>` entries in existing Unity-generated root `.csproj` files. Source ownership follows `.asmdef` and `.asmref` files. The command resolves direct references by assembly name or Unity GUID in `Assets/` and embedded `Packages/`, adds missing links and removes stale links between known assemblies. Selecting a project updates only its outgoing references and sources.
+Creates missing root `.csproj` files and updates `<Compile>` and `<ProjectReference>` entries without starting Unity. Source ownership follows `.asmdef` and `.asmref` files. The command resolves direct references by assembly name or Unity GUID in `Assets/` and embedded `Packages/`, adds missing links and removes stale links between known assemblies. Selecting a project also creates its missing local dependencies recursively. Existing dependency projects stay untouched unless selected.
 
 ```text
 kit-csproj --dry-run --json
@@ -279,7 +279,15 @@ kit-csproj
 kit-csproj Company.Product.Tests
 ```
 
-Unity still generates new projects, default assemblies, the solution, DLL references and external package references. A missing local dependency project skips the referring project and returns exit code 1. References outside the known local assembly set are preserved. Review the preview and regenerate in Unity after deleting or renaming assemblies.
+A new project requires a local `.csproj` with a matching `.asmdef`. The engine and override flags, precompiled references, included and excluded platforms, define constraints, version defines, optional Unity references and local `csc.rsp` must match. List order is ignored. Response file order matters. `Assembly-CSharp` alone cannot establish compatibility.
+
+Matching templates must agree on inherited compiler properties, binary references, analyzers and imports. Referenced DLL and analyzer paths must exist. If a template is missing or ambiguous, both preview and sync return exit code 1 before writing any files. The error identifies the assembly and the mismatch. Regenerate in Unity if needed.
+
+The command sets the target assembly name, namespace, unsafe flag, GUID and output path separately. Local references and explicit package dependencies come from the target assembly. Editor-only assemblies that declare neither test runner receive both `UnityEngine.TestRunner` and `UnityEditor.TestRunner`. An explicit reference to either runner, by name or GUID, suppresses this implicit pair.
+
+Package GUIDs resolve through `Library/PackageCache`. A package project must exist on disk and be listed in the selected solution. Otherwise the command uses its DLL in `Library/ScriptAssemblies` and stops before writing if the DLL is missing. This also applies when there is no solution. Existing projects keep their external references.
+
+The command adds selected projects to the existing `<checkout>.sln` or the only root solution, including configuration mappings. It reuses solution GUIDs when recreating files and otherwise generates Rider-compatible GUIDs. With no root solution it only syncs project files. Review the preview and regenerate in Unity for default assemblies, assembly deletions or renames, or changes to compiler and plug-in settings.
 
 ## `kit-sub`
 

@@ -73,6 +73,8 @@ Clean tracked source-file modification times may be normalized to their last com
 
 Prelaunch verification checks the source tree and the synced inputs again and retries on observed changes. Verification scans the checkout sequentially. An external writer can still race the final scan, so keep inputs stable when repeatable test evidence matters.
 
+`kit-csproj` needs compatible Unity-generated projects to create missing ones. It can omit non-source `None` items such as assets. Regenerate in Unity after changes to packages, compiler settings or plug-ins. See the [mirror regression check](../CONTRIBUTING.md#compare-kit-csproj-with-unity).
+
 `kit-asm fix`, reference/using operations with `--apply`, `kit-csproj`, and `kit-sub` edit project files. Review changes and retain version-control backups. For `kit-sub` and `kit-csproj`, ordinary single-link POSIX targets use a same-directory replacement after a version check. Windows files and hard links are updated in place to preserve their access rules or link identity. An interrupted in-place write can leave partial content. A concurrent external writer can still race the last version check.
 
 Assembly edits are compiled for verification and unverified edits are restored, but compilation cannot prove runtime correctness or project-specific conventions.
