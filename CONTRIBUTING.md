@@ -83,7 +83,9 @@ Review diffs for unintended file edits and personal paths. The project is licens
 
 ## Publish a stable release
 
-Set a new, higher `X.Y.Z` version in `pyproject.toml` and land the change on `main`. In GitHub Actions, run **Native checks** on `main` with **Publish the version** selected. The release job runs only after the entire native matrix passes. It creates `vX.Y.Z` at the tested commit with generated release notes and refuses existing tags. Normal pushes and pull requests only run checks.
+Set a new, higher `X.Y.Z` version in `pyproject.toml` and land the change on `main`. Optionally put user-facing notes in `docs/releases/X.Y.Z.md`. In GitHub Actions, run **Native checks** on `main` with **Publish the version** selected. The release job runs only after the entire native matrix passes. It creates `vX.Y.Z` at the tested commit, appends GitHub's generated notes and refuses existing tags.
+
+Pull requests and pushes to `main` test the source archive on Linux, Windows and Intel macOS 26. The required check keeps its existing name `native (macos-latest, 3.x)`. Manual runs also test macOS 26 on Apple Silicon. If a hosted runner never starts, retry that job from Actions. A successful retry also runs its dependent release job.
 
 ## NUnit host checks in CI
 

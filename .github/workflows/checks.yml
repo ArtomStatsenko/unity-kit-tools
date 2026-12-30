@@ -1,6 +1,7 @@
 name: Native checks
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -12,17 +13,19 @@ permissions:
   contents: read
 jobs:
   native:
+    name: native (${{ matrix.os }}, ${{ matrix.python }})
     strategy:
       fail-fast: false
       matrix:
+        # Keep the required macos-latest check name. Manual runs also cover Apple Silicon.
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["macos-latest","macos-26"]' || '["macos-latest"]') }}
+        python: ['3.x']
         include:
           - os: ubuntu-latest
             python: '3.11'
-          - os: macos-latest
-            python: '3.x'
           - os: windows-latest
             python: '3.x'
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && 'macos-26-intel' || matrix.os }}
     timeout-minutes: 15
     env:
       PYTHONUTF8: '1'
@@ -39,7 +42,10 @@ jobs:
           check-latest: false
           skip-lts-prepass: true
       - run: dotnet --info
-      - run: python -m pip install .
+      - name: Install the source archive on ${{ runner.os }} ${{ runner.arch }}
+        run: |
+          git archive --format=zip --prefix=unity-kit-tools/ -o kit-source.zip HEAD
+          python -m pip install ./kit-source.zip
       - run: python scripts/fetch-test-nunit.py "${{ runner.temp }}/kit-test-nunit/nunit.framework.dll"
       - run: python tests/run.py
         env:
@@ -68,4 +74,8 @@ jobs:
             echo "Tag v$version already exists. Bump the project version first."
             exit 1
           fi
-          gh release create "v$version" --target "$GITHUB_SHA" --generate-notes --title "Unity Kit Tools v$version"
+          notes=()
+          if [[ -f "docs/releases/$version.md" ]]; then
+            notes=(--notes "$(cat "docs/releases/$version.md")")
+          fi
+          gh release create "v$version" --target "$GITHUB_SHA" --generate-notes --title "Unity Kit Tools v$version" "${notes[@]}"
