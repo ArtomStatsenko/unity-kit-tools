@@ -38,6 +38,12 @@ Test runs need the Unity Editor version in `ProjectSettings/ProjectVersion.txt` 
 
 Use `-h` for focused help and `--help-all` for the full command reference. Help runs without a Unity project. Set `NO_COLOR=1` for plain terminal output.
 
+## Updates
+
+Run `kit --version` to see your version or `kit update --check` to check GitHub now. Press **U** in the main menu or run `kit update` to read the release notes and confirm before installing. No Unity project is required.
+
+Interactive commands check for stable releases in the background once a day. Set `KIT_NO_UPDATE_CHECK=1` to disable automatic checks and notices. See [update behavior](docs/tools.md#updates) for pip and editable installs.
+
 ## Test workflows
 
 - **Quick check while editing.** `kit-test quick --plan --json` lists fixture names in `scope.fixtures`. Run `kit-test quick` to execute that selection. Indirect calls, reflection and runtime bindings can escape static analysis.

@@ -232,6 +232,8 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
+    import kit_update
+    kit_update.notify()
     try:
         code = main()
     except SystemExit as error:

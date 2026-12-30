@@ -10,6 +10,10 @@ The tools consume Unity-generated `Library/Bee` response files and editor DLLs. 
 
 Self-checks use temporary projects, fake editor processes, or the NUnit .NET host. These establish tool behavior; they do not establish rendering, audio, PlayMode behavior, target-platform builds, or production performance. Real Unity validation must name the operating system, Unity version, project revision, test scope, and exit code.
 
+## Updating
+
+The updater follows stable `vX.Y.Z` GitHub releases. Unreleased commits on `main` do not trigger notifications. Updating an editable checkout changes its source files. If dependencies or entry points change, rerun `python -m pip install -e .` in that checkout. For externally managed Python environments, use the original installer if pip refuses the upgrade.
+
 ## What `kit-test` covers
 
 `kit-test` runs EditMode tests. Use `kit-unity PlayMode ...` for PlayMode; neither command is a player-build test harness.

@@ -4234,6 +4234,8 @@ class Tail:
 
 
 if __name__ == "__main__":
+    import kit_update
+    kit_update.notify()
     args = sys.argv[1:]
     help_args = ["ignore", *ignore_arguments(args[1:])[1]] if args[:1] == ["ignore"] else args
     if kit_help.requested(help_args):

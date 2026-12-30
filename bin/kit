@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import kit_platform
+import kit_update
 from kit_preview import _read_key
 from kit_progress import styled, supports_live_output
 
@@ -42,12 +43,22 @@ MENUS = {"": PROJECT_ACTIONS, "Tests": TEST_ACTIONS, "Assemblies": ASM_ACTIONS}
 
 def menu():
     args = sys.argv[1:]
+    if args == ["--version"]:
+        print(f"Unity Kit Tools v{kit_update.version()}")
+        return 0
+    if args in (["update"], ["update", "--check"]):
+        return kit_update.update(check="--check" in args)
     if args or not (sys.stdin.isatty() and sys.stdout.isatty()):
         print(__doc__, "Run kit in an interactive terminal, or use a command directly:", sep="\n")
+        print("  kit --version                   Show the installed version")
+        print("  kit update --check              Check the latest stable release")
+        print("  kit update                      Review changes and confirm the update")
         for name, _, command in (*TEST_ACTIONS, *ASM_ACTIONS, *PROJECT_ACTIONS):
             if isinstance(command, tuple):
                 print(f"  {' '.join(command):31} {name}")
-        return int(bool(args and args not in (["--help"], ["-h"])))
+        return int(bool(args and args not in (["--help"], ["-h"], ["update", "--help"], ["update", "-h"])))
+    updates = kit_update.start()
+    version = kit_update.version()
     section = ""
     selected = 0
     # The alternate screen keeps the invoking terminal and the command's output intact.
@@ -57,8 +68,10 @@ def menu():
             print("\033[?1049h", end="")
         while True:
             actions = MENUS[section]
-            title = f"Unity Kit Tools / {section}" if section else "Unity Kit Tools"
+            title = f"Unity Kit Tools / {section}" if section else f"Unity Kit Tools v{version}"
             rows = [styled(title, "1") if ansi else title, ""]
+            if not section and updates and (latest := kit_update.available()):
+                rows.extend([f"  ↑ Update available · v{latest}     U  Update", ""])
             for index, (name, description, *_) in enumerate(actions):
                 marker = "➤" if index == selected else " "
                 label = f"{marker} {index + 1}. {name:20}"
@@ -74,6 +87,9 @@ def menu():
                 continue
             if key.lower() == "q" or key in ("", "\x04", "\x03"):
                 return 0
+            if not section and key.lower() == "u":
+                command = None
+                break
             if key in ("\x1b", "0") and section:
                 section, selected = "", parent_selected
                 continue
@@ -87,6 +103,8 @@ def menu():
             section, parent_selected, selected = command, selected, 0
     finally:
         print("\033[?1049l" if ansi else "\n", end="", flush=True)
+    if command is None:
+        return kit_update.update()
     tool, *arguments = command
     marker = styled("➤", "36") if ansi else "➤"
     print(marker, " ".join([tool, *arguments]), flush=True)

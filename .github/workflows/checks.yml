@@ -1,5 +1,13 @@
 name: Native checks
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the version from pyproject.toml after all native checks pass (main only)
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -38,3 +46,26 @@ jobs:
           GT_NUNIT: ${{ runner.temp }}/kit-test-nunit/nunit.framework.dll
           KIT_CACHE_DIR: ${{ runner.temp }}/kit-tools-cache
       - run: python tests/installation-check.py
+
+  release:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    needs: native
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Publish the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          [[ "$version" =~ ^(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}$ ]]
+          existing=$(git ls-remote origin "refs/tags/v$version")
+          if [[ -n "$existing" ]]; then
+            echo "Tag v$version already exists. Bump the project version first."
+            exit 1
+          fi
+          gh release create "v$version" --target "$GITHUB_SHA" --generate-notes --title "Unity Kit Tools v$version"

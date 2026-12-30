@@ -1703,6 +1703,8 @@ def output_options(argv):
 
 
 if __name__ == '__main__':
+    import kit_update
+    kit_update.notify()
     if hasattr(sys.stdout, 'reconfigure'): sys.stdout.reconfigure(encoding='utf-8')
     args = sys.argv[1:]
     flags, action = output_options(args)

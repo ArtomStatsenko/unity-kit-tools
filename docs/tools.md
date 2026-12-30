@@ -6,6 +6,20 @@ For JSON discovery, runs, status, failure reports and edit previews, see the [ag
 
 Terminal runs show a status symbol, the operation, and its outcome. Test and compilation runs end with a verdict and total elapsed time. Use `--details` with `kit-test`, `kit-asm check`, `kit-unity` runs, or `kit-wait` for diagnostics. Set `NO_COLOR` for plain terminal output.
 
+## Updates
+
+| Command | Behavior |
+| --- | --- |
+| `kit --version` | Print the local version without network access. |
+| `kit update --check` | Query the latest stable GitHub release immediately, even with automatic checks disabled. |
+| `kit update` or **U** in the main menu | Check now, show the release notes and ask before installing. Enter declines. |
+
+The menu and interactive commands share a 24-hour cache under `KIT_CACHE_DIR` (default `~/.cache`). A background request can finish after the command exits. The next invocation picks up its result. Notices appear in the menu or on stderr at command exit. Offline checks are silent and retry after an hour. No project data is sent.
+
+Automatic checks and notices are disabled for redirected streams, CI, recognized agent sessions, help, discovery, JSON, JSONL and list output. Set `KIT_NO_UPDATE_CHECK=1` for other automation. Explicit checks return 0 when successful, including when an update is available or no release has been published. A failed check or installation returns 1.
+
+The updater uses the running Python's pip to install the release archive. Editable installs and commands run directly from the source tree use `git pull --ff-only` from the release tag in the tools checkout. This requires a clean `main` branch and the official GitHub origin. Settings, mirrors and test caches stay in place.
+
 ## Help and colors
 
 All six commands accept `-h`, `--help`, and `--help-all`. Help is available without a Unity project or editor and exits 0 before command execution; it does not edit files, acquire mirrors, run tests, or change the run board.

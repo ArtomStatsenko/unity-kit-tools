@@ -53,7 +53,7 @@ with tempfile.TemporaryDirectory() as tmp:
         try:
             mode_flags = termios.ICANON | termios.ECHO | termios.ISIG
             original = termios.tcgetattr(slave)[3] & mode_flags
-            env = dict(os.environ, TERM="xterm")
+            env = dict(os.environ, TERM="xterm", KIT_NO_UPDATE_CHECK="1")
             env.pop("NO_COLOR", None)
             asm_selected = "➤ 2. Assemblies".encode()
             sync_selected = "➤ 3. Sync C# projects".encode()

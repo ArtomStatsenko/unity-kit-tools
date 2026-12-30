@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "unity-kit-tools"
-version = "0.1.0"
+version = "0.2.0"
 description = "Native command-line helpers for Unity testing and assembly maintenance"
 readme = "README.md"
 requires-python = ">=3.11"

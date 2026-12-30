@@ -1,4 +1,4 @@
-#compdef kit-asm kit-test kit-unity kit-csproj kit-sub kit-wait
+#compdef kit kit-asm kit-test kit-unity kit-csproj kit-sub kit-wait
 
 _kit_git_refs() {
   local -a refs
@@ -62,6 +62,15 @@ local -a modes
 modes=(EditMode PlayMode)
 
 case $tool in
+  kit)
+    help=('(-h --help)'{-h,--help}'[show help]')
+    if (( CURRENT == 2 )); then
+      args=('1:action:(update)')
+      options=('--version[show installed version]')
+    elif [[ $action == update ]]; then
+      shift words; (( CURRENT-- ))
+      options=('--check[check without installing]')
+    fi;;
   kit-asm)
     if (( CURRENT == 2 )); then
       args=('1:command:(check fix compile normalize-refs refs usings engine core reset)')

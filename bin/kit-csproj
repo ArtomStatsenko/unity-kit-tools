@@ -445,6 +445,8 @@ def main(args):
 
 
 if __name__ == "__main__":
+    import kit_update
+    kit_update.notify()
     args = sys.argv[1:]
     flags = []
     for arg in args:

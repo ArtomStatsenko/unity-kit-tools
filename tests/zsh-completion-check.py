@@ -51,6 +51,9 @@ with tempfile.TemporaryDirectory() as tmp:
         os.write(terminal, b"""fpath=("$COMPLETIONS" $fpath); autoload -Uz compinit; compinit -D; KEYTIMEOUT=1; bindkey -e; bindkey '^I' complete-word; bindkey '^L' list-choices; capture() { print -rn -- "$BUFFER" > result; BUFFER=''; zle -R; print -rn -- $'\\036'; }; zle -N capture; bindkey '^X' capture; PS1=''; print -rn -- $'\\035'\n""")
         until(b"\x1d")
         cases = {
+            "kit up": "kit update",
+            "kit update --ch": "kit update --check",
+            "kit --ver": "kit --version",
             "kit-asm nor": "kit-asm normalize-refs",
             "kit-asm normalize-refs g": "kit-asm normalize-refs guid",
             "kit-asm compile --ba": "kit-asm compile --base=",

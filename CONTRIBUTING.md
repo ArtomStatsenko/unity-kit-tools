@@ -81,6 +81,10 @@ Keep skipped checks and unavailable platforms visible in the PR. Cross-platform 
 
 Review diffs for unintended file edits and personal paths. The project is licensed under [MIT](LICENSE); preserve existing copyright and license notices when reusing code.
 
+## Publish a stable release
+
+Set a new, higher `X.Y.Z` version in `pyproject.toml` and land the change on `main`. In GitHub Actions, run **Native checks** on `main` with **Publish the version** selected. The release job runs only after the entire native matrix passes. It creates `vX.Y.Z` at the tested commit with generated release notes and refuses existing tags. Normal pushes and pull requests only run checks.
+
 ## NUnit host checks in CI
 
 The native matrix installs the .NET 8 SDK and downloads Unity's pinned public NUnit test dependency with `scripts/fetch-test-nunit.py`. The script verifies SHA256 and reads only the expected DLL member; no downloaded binary is committed or packaged. `GT_NUNIT` names the temporary DLL and `KIT_CACHE_DIR` isolates build/learning state. The upstream package retains its own license terms, linked in that script.
