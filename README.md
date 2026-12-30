@@ -6,7 +6,7 @@ Run Unity tests, inspect assembly dependencies, and sync C# project files from y
   <img src="docs/media/kit-menu.png" width="720" alt="The interactive kit menu, with Run affected tests selected. Other actions include previewing a test plan, checking assemblies, and syncing C# projects.">
 </p>
 
-[Quick start](#quick-start) · [Commands](#commands) · [Test workflows](#test-workflows) · [Documentation](#documentation)
+[Quick start](#quick-start) · [Commands](#commands) · [Updates](#updates) · [Test workflows](#test-workflows) · [Documentation](#documentation)
 
 ## Quick start
 
@@ -43,6 +43,35 @@ Use `-h` for focused help and `--help-all` for the full command reference. Help 
 Run `kit --version` to see your version or `kit update --check` to check GitHub now. Press **U** in the main menu or run `kit update` to read the release notes and confirm before installing. No Unity project is required.
 
 Interactive commands check for stable releases in the background once a day. Set `KIT_NO_UPDATE_CHECK=1` to disable automatic checks and notices. See [update behavior](docs/tools.md#updates) for pip and editable installs.
+
+### Upgrading from 0.1.0
+
+Version 0.1.0 needs a one-time manual upgrade. Activate the Python environment you used to install the tools. Run the Git commands from the `unity-kit-tools` checkout on a clean `main` branch.
+
+**Standard install (`python -m pip install .`)** — pull the release and reinstall the package.
+
+```sh
+git pull --ff-only origin refs/tags/v0.2.0
+python -m pip install --upgrade .
+kit --version
+```
+
+If you no longer have the checkout, install the release archive directly.
+
+```sh
+python -m pip install --upgrade https://github.com/ArtomStatsenko/unity-kit-tools/archive/refs/tags/v0.2.0.zip
+kit --version
+```
+
+**Editable install (`python -m pip install -e .`)** — the commands run directly from the checkout. Pull the release and refresh the package metadata while keeping the install editable.
+
+```sh
+git pull --ff-only origin refs/tags/v0.2.0
+python -m pip install -e .
+kit --version
+```
+
+Once `kit --version` shows `Unity Kit Tools v0.2.0`, use `kit update` for future releases.
 
 ## Test workflows
 
