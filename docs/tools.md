@@ -259,7 +259,7 @@ kit-wait --timeout 180
 kit-wait --from 12345
 ```
 
-Call `mark` before changing code; `--from BYTE` uses an explicit log offset when several sessions share the machine. Without a saved mark, the command starts at the current log end. `UT_EDITOR_LOG` selects a different log; marks live in per-user state and record the log path and file identity. The waiter reads appended bytes and retains split lines across polls.
+Call `mark` before changing code; `--from BYTE` uses an explicit log offset when several sessions share the machine. Without a saved mark, the command starts at the current log end. `UT_EDITOR_LOG` selects a different log; marks live in per-user state and record the log path and file identity. The waiter reads appended bytes and retains split lines across polls. Only a Tundra verdict line signals completion. Quoted or embedded mentions are ignored.
 
 Default editor logs:
 

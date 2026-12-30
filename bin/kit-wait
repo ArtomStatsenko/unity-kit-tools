@@ -22,6 +22,13 @@ import kit_help
 from kit_progress import LiveProgress, phase_line, result_lines, total_line, supports_live_output
 
 
+TUNDRA_VERDICT = re.compile(
+    r'(?:\*\*\* )?Tundra build (success|failed)'
+    r'(?: \(\d+(?:\.\d+)? seconds(?: - \d+:\d{2}:\d{2})?\))?'
+    r'(?:, \d+ items updated(?:, \d+ (?:items )?evaluated)?|\. \d+ items\.?)?'
+)
+
+
 class CompileLog:
     def __init__(self, offset, identity, marked, tail=b''):
         self.offset, self.identity, self.marked = offset, identity, marked
@@ -29,22 +36,26 @@ class CompileLog:
         self.started = self.done = self.saw_start = False
         self.block, self.last = [], ''
         self.verdict = ''
+        self.reset = False
 
     def line(self, line):
         if 'bee_backend' in line and re.search(r'Starting: .*bee_backend', line):
             if self.done:
                 self.last = '\n'.join(self.block)
             self.block, self.done, self.started = [], False, True
-        if 'Tundra build failed' in line or ('error CS' in line and re.search(r'error CS\d+: ', line)):
+        verdict = TUNDRA_VERDICT.fullmatch(line.strip())
+        if (verdict and verdict.group(1) == 'failed') or ('error CS' in line and re.search(r'error CS\d+: ', line)):
             self.block.append(line.rstrip('\r\n'))
-        if ('Tundra build success' in line or 'Tundra build failed' in line) and (self.started or not self.marked):
+        if verdict and (self.started or not self.marked):
             self.done = True
             self.block.append('done')
 
     def poll(self, log):
+        self.reset = False
         try:
             stream = log.open('rb')
         except FileNotFoundError:  # between removal and creation during rotation
+            self.reset = True
             return ''
         with stream:
             info = os.fstat(stream.fileno())
@@ -55,11 +66,13 @@ class CompileLog:
                 return self.verdict
             if identity != self.identity or info.st_size < previous_end:
                 self.__init__(0, identity, self.marked)
+                self.reset = True
             elif self.tail:
                 # copytruncate can refill this inode past the old offset between polls.
                 stream.seek(self.size - len(self.tail))
                 if stream.read(len(self.tail)) != self.tail:
                     self.__init__(0, identity, self.marked)
+                    self.reset = True
             stream.seek(self.offset)
             partial = None
             for raw in stream:
@@ -171,8 +184,10 @@ def main(argv=None):
                 live.write("")
                 live.flush()
             time.sleep(0.2)  # output can land just after the Tundra verdict
-            block = reader.poll(log) or block
-            break
+            settled = reader.poll(log)
+            if settled or reader.reset:
+                block = settled or block
+                break
         elapsed = time.monotonic() - started
         if elapsed >= args.timeout:
             if live:
@@ -194,16 +209,18 @@ def main(argv=None):
             last_phase, next_progress = phase, elapsed + 60
         time.sleep(min(0.2, args.timeout - elapsed))
     errors = sorted(set(re.findall(r'(?:\S.*?\(\d+,\d+\): )?error CS\d+: .*', block)))
+    failed = any((match := TUNDRA_VERDICT.fullmatch(line.strip())) and match.group(1) == 'failed'
+                 for line in block.splitlines())
     elapsed = round(time.monotonic() - started)
     if args.json:
-        outcome = 'compile_errors' if errors else 'build_failed' if 'Tundra build failed' in block else 'success'
+        outcome = 'compile_errors' if errors else 'build_failed' if failed else 'success'
         print(json.dumps({'schema_version': 1, 'tool': 'kit-wait', 'action': 'wait', 'exit_code': int(outcome != 'success'), 'outcome': outcome, 'path': str(log), 'elapsed_seconds': elapsed, 'error_count': len(errors), 'errors': [error[:1000] for error in errors[:20]]}, ensure_ascii=True))
         return 1 if outcome != 'success' else 0
     if errors:
         for error in errors[:20] if args.details else ():
             print('  ' + error)
         verdict = f'✗ {len(errors)} error CS'
-    elif 'Tundra build failed' in block:
+    elif failed:
         if args.details:
             print(f'  {log}')
         verdict = '✗ the build failed with no error CS line'
