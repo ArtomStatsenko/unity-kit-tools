@@ -356,6 +356,30 @@ def located_errors(outputs):
                               for line in re.findall(r"^\s*(\S.*error CS\d+.*)$", stdout, re.M)))
 
 
+def compiler_diagnostics(name, stage_name, stdout):
+    found = []
+    for text in stdout.splitlines():
+        header = r"(?P<severity>error|warning) (?P<code>CS\d+):\s*(?P<message>.*)$"
+        match = re.match(r"^\s*(?:(?i:CSC)\s*:\s*)?" + header, text)
+        location = None
+        if not match:
+            location = re.match(
+                r"^\s*(?P<file>.+?)\((?P<line>\d+),(?P<column>\d+)"
+                r"(?:,(?P<end_line>\d+),(?P<end_column>\d+))?\):\s*" + header, text)
+            match = location
+        if not match or match.group("severity") != "error":
+            continue
+        file = location.group("file") if location else None
+        item = {"assembly": name, "stage": stage_name, "code": match.group("code"),
+                "file": file.replace("\\", "/").removeprefix(REPO + "/") if file else None,
+                "line": int(location.group("line")) if location else None,
+                "column": int(location.group("column")) if location else None, "message": match.group("message")}
+        if location and location.group("end_line"):
+            item.update(end_line=int(location.group("end_line")), end_column=int(location.group("end_column")))
+        found.append(item)
+    return found
+
+
 def owner_dir(path, assembly_dirs):
     """The folder of the assembly a file belongs to: the deepest asmdef folder above it."""
     return max((d for d in assembly_dirs if path.startswith(d + "/")), key=len, default=None)
@@ -932,7 +956,7 @@ def cycle_members(names):
     return sorted(found)
 
 
-def rebuild(names, strict=False):
+def rebuild(names, strict=False, diagnostics=None):
     """Compile ref-only, in dependency order, every assembly of ours the named ones reach, so their
     references are this checkout's API, not the template's. One that fails leaves its template ref.dll.
     strict: stop at the first level that does not build, so no compile above it reads that template
@@ -959,6 +983,8 @@ def rebuild(names, strict=False):
                     (new if ok is None else failed).append(name)
                     if strict and ok is False:
                         outputs.append(stdout)
+                        if diagnostics is not None:
+                            diagnostics.extend(compiler_diagnostics(name, "reference", stdout))
                 done.add(name)
                 stage("Build ref DLLs", len(done), len(closure))
             if strict and (failed or new):
@@ -2538,15 +2564,16 @@ def compile_branch(base=None):
     targets, _ = touched(changed, info)
     users = [name for name in dependents(targets) if scripts(info[name]["dir"])]
     if not users:
-        JSON_RESULT.update(base=LAST_BASE, status="empty", assemblies=[], compiled=[], failed=[], no_response=[], errors=[])
+        JSON_RESULT.update(base=LAST_BASE, status="empty", assemblies=[], compiled=[], failed=[], no_response=[], errors=[], diagnostics=[])
         say(f"✓ compile · {base_note} · no affected scripts · {fmt(time.time() - T0)}")
         return
     say(f"{base_note} · {len(targets)} touched · {len(users)} to compile" + template_note())
-    failed, new, cycle, blocked, errors = rebuild(users, strict=True)
+    diagnostics = []
+    failed, new, cycle, blocked, errors = rebuild(users, strict=True, diagnostics=diagnostics)
     if failed or new or cycle:
         status = "failed" if failed else "incomplete"
         JSON_RESULT.update(base=LAST_BASE, status=status, assemblies=users, compiled=[], failed=failed,
-                           no_response=new, cycle=cycle, blocked=blocked, errors=errors)
+                           no_response=new, cycle=cycle, blocked=blocked, errors=errors, diagnostics=diagnostics)
         outcome = []
         if failed:
             outcome.append(f"{len(failed)} failed: {', '.join(map(short, failed))}")
@@ -2567,6 +2594,8 @@ def compile_branch(base=None):
     failed = [name for name, (ok, _) in zip(users, results) if ok is False]
     new = [name for name, (ok, _) in zip(users, results) if ok is None]
     errors = located_errors(stdout for _, stdout in results)
+    for name, (_, stdout) in zip(users, results):
+        diagnostics.extend(compiler_diagnostics(name, "compile", stdout))
     say(f"{'✗' if failed else '!' if new else '✓'} compile · {len(users) - len(failed) - len(new)} of {len(users)} compile"
         + (f" · {len(failed)} do not: {', '.join(map(short, failed))}" if failed else "")
         + (f" · {len(new)} need Unity (no rsp): {', '.join(map(short, new))}" if new else "") + f" · {fmt(time.time() - T0)}")
@@ -2574,7 +2603,7 @@ def compile_branch(base=None):
         print(error)
     if len(errors) > 40:
         print(f"· {len(errors) - 40} more errors")
-    JSON_RESULT.update(base=LAST_BASE, status="failed" if failed else "incomplete" if new else "passed", assemblies=users, compiled=[name for name, (ok, _) in zip(users, results) if ok is True], failed=failed, no_response=new, errors=errors)
+    JSON_RESULT.update(base=LAST_BASE, status="failed" if failed else "incomplete" if new else "passed", assemblies=users, compiled=[name for name, (ok, _) in zip(users, results) if ok is True], failed=failed, no_response=new, errors=errors, diagnostics=diagnostics)
     sys.exit(2 if failed else 1 if new else 0)
 
 
